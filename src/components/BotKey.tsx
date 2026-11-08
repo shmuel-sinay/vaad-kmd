@@ -49,7 +49,8 @@ export function KeyGuide({ onSaved, compact }: { onSaved: () => void; compact?: 
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
-  const looksRight = /^AIza[0-9A-Za-z_-]{30,}$/.test(key.trim());
+  // Keys start with AIza or (newer ones) AQ. so only the length and characters are checked here; Google decides.
+  const looksRight = /^[0-9A-Za-z._-]{30,}$/.test(key.trim());
 
   async function save(e: FormEvent) {
     e.preventDefault();
@@ -116,13 +117,18 @@ export function KeyGuide({ onSaved, compact }: { onSaved: () => void; compact?: 
           <ol>
             <li>באתר של Google לוחצים על הכפתור <b dir="ltr">Create API key</b> (הכפתור הכחול, בדרך כלל למעלה בצד).</li>
             <li>אם שואלים באיזה פרויקט, בוחרים <b>"Create API key in new project"</b>, או הפרויקט שמוצע. לא משנה איזה.</li>
-            <li>מופיע מפתח ארוך שמתחיל ב-<b dir="ltr">AIza</b>. לוחצים על סמל ההעתקה לידו (שני ריבועים), או מסמנים אותו ומעתיקים.</li>
+            <li>מופיע מפתח ארוך, שמתחיל בדרך כלל ב-<b dir="ltr">AIza</b> או ב-<b dir="ltr">AQ.</b> לוחצים על סמל ההעתקה לידו (שני ריבועים), או מסמנים אותו ומעתיקים.</li>
           </ol>
           <details className="key-why">
             <summary>אין לי את הכפתור, או משהו לא עובד</summary>
             <ul>
               <li>צריך חשבון Google רגיל של מי שמעל גיל 18. אם זה חשבון של בית ספר או ארגון, ייתכן שהוא חסום: נסה חשבון Gmail אחר.</li>
-              <li>אם מופיעה הודעה על תנאי שימוש, מאשרים אותם קודם.</li>
+              <li>
+                אם כתוב <b>"צריך לאשר תחילה את תנאי השימוש של Google Cloud"</b>: זה קורה בחשבון חדש. נכנסים ל-
+                <a href="https://console.cloud.google.com" target="_blank" rel="noreferrer" dir="ltr">console.cloud.google.com</a>, מאשרים את התנאים,
+                וחוזרים ל-AI Studio ולוחצים שוב Create API key.
+              </li>
+              <li>אם מבקשים ליצור פרויקט ב-Google Cloud, יוצרים אחד (שם חופשי, בלי כרטיס אשראי) וחוזרים.</li>
               <li>כבר יש מפתח ברשימה? אפשר להשתמש בו, ללחוץ על המפתח ולהעתיק.</li>
             </ul>
           </details>
@@ -133,10 +139,10 @@ export function KeyGuide({ onSaved, compact }: { onSaved: () => void; compact?: 
         <div>
           <p>מדביקים כאן את המפתח שהעתקת. אנחנו נבדוק מול Google שהוא עובד, ואז נשמור אותו.</p>
           <div className="row gap">
-            <input className="grow" dir="ltr" value={key} onChange={(e) => { setKey(e.target.value); setProblem(''); }} placeholder="AIza…" aria-label="המפתח" autoFocus />
+            <input className="grow" dir="ltr" value={key} onChange={(e) => { setKey(e.target.value); setProblem(''); }} placeholder="AIza… / AQ.…" aria-label="המפתח" autoFocus />
             <button className="btn filled" disabled={busy || key.trim().length < 20}>{busy ? 'בודק…' : 'בדיקה ושמירה'}</button>
           </div>
-          {key.trim() && !looksRight && <p className="muted small">המפתח בדרך כלל מתחיל ב-AIza ואורכו כ-39 תווים. בדוק שהעתקת את כולו.</p>}
+          {key.trim() && !looksRight && <p className="muted small">המפתח ארוך (כ-39 תווים ומעלה), בלי רווחים. בדוק שהעתקת את כולו.</p>}
           {problem && <p className="small" style={{ color: 'var(--danger)' }} dir="auto">{problem}</p>}
         </div>
       )}
