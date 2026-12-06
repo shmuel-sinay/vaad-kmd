@@ -2,7 +2,7 @@ name: Deploy to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, claude/hopeful-archimedes-fpsc74]
   workflow_dispatch:
 
 permissions:
