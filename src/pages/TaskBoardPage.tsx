@@ -332,10 +332,10 @@ export default function TaskBoardPage({ token }: { token: string }) {
   const canInvite = (t: Task) => t.status !== 'done' && (t.assignee_id == null || t.assignee_id === meId || t.created_by === meId || isManager);
 
   async function take(t: Task) {
-    await act('task_take', { p_task: t.id }, 'המשימה עברה לדף שלך');
+    await act('task_take', { p_task: t.id }, 'המשימה עברה לדף שלך. לקחת בטעות? יש כפתור "לקחתי בטעות" על המשימה');
   }
   async function release(t: Task) {
-    if (!(await confirm({ title: 'להחזיר את המשימה ללוח?', body: 'היא תחזור להיות פנויה, וכל אחד יוכל לקחת אותה.', confirmLabel: 'החזרה ללוח' }))) return;
+    if (!justTaken(t, meId) && !(await confirm({ title: 'להחזיר את המשימה ללוח?', body: 'היא תחזור להיות פנויה, וכל אחד יוכל לקחת אותה.', confirmLabel: 'החזרה ללוח' }))) return;
     await act('task_release', { p_task: t.id }, 'המשימה חזרה ללוח');
   }
   async function setDone(t: Task, done: boolean) {
@@ -352,7 +352,7 @@ export default function TaskBoardPage({ token }: { token: string }) {
     setTab('chats');
   }
   const handlers = { take, release, setDone, remove, open: (t: Task) => setOpenTask(t.id), invite: setInviting, edit: setEditing, chat: openChat };
-  const perms = { meId, canEdit, canDelete, canInvite };
+  const perms = { meId, isManager, canEdit, canDelete, canInvite };
 
   const visible = tasks.filter((t) => (filter === 'all' || t.status === filter) && (!query.trim() || `${t.title} ${t.body}`.includes(query.trim())));
   const sorted = [...visible].sort((a, b) => {
@@ -497,6 +497,7 @@ export default function TaskBoardPage({ token }: { token: string }) {
 type Act = (fn: string, args: Record<string, unknown>, done?: string) => Promise<boolean>;
 interface Perms {
   meId: number | null;
+  isManager: boolean;
   canEdit: (t: Task) => boolean;
   canDelete: (t: Task) => boolean;
   canInvite: (t: Task) => boolean;
@@ -524,6 +525,11 @@ function Tags({ t, nickOf }: { t: Task; nickOf: (id: number | null) => string | 
   );
 }
 
+/** Taken by me in the last 15 minutes: offered as "took it by mistake", undone in one tap. */
+function justTaken(t: Task, meId: number | null): boolean {
+  return t.status === 'taken' && t.assignee_id === meId && !!t.taken_at && Date.now() - new Date(t.taken_at).getTime() < 15 * 60_000;
+}
+
 /** The main actions for a task, by who is looking. */
 function TaskActions({ t, perms, h, compact }: { t: Task; perms: Perms; h: Handlers; compact?: boolean }) {
   const mine = t.assignee_id === perms.meId;
@@ -531,9 +537,13 @@ function TaskActions({ t, perms, h, compact }: { t: Task; perms: Perms; h: Handl
   if (t.status === 'open') out.push(<button key="take" className="btn tonal small" onClick={() => h.take(t)}><Icon name="check" size={16} /> אני לוקח</button>);
   if (t.status === 'taken' && (mine || perms.canEdit(t))) out.push(<button key="done" className="btn tonal small" onClick={() => h.setDone(t, true)}><Icon name="task_alt" size={16} /> בוצע</button>);
   if (t.status === 'open' && t.created_by === perms.meId && !compact) out.push(<button key="done2" className="btn text small" onClick={() => h.setDone(t, true)}><Icon name="task_alt" size={16} /> סמן כבוצע</button>);
+  if (mine && t.status === 'taken') {
+    const oops = justTaken(t, perms.meId);
+    out.push(<button key="rel" className="btn text small" onClick={() => h.release(t)} title="המשימה תחזור להיות פנויה בלוח"><Icon name="undo" size={16} /> {oops ? 'לקחתי בטעות' : 'החזרה ללוח'}</button>);
+  }
   if (perms.canInvite(t)) out.push(<button key="inv" className="btn text small" onClick={() => h.invite(t)}><Icon name="person_add" size={16} /> {mine ? 'העברה למישהו' : 'הזמנת מישהו'}</button>);
   if (!compact) {
-    if (t.status === 'taken' && (mine || perms.canEdit(t)) && (mine || perms.canDelete(t))) out.push(<button key="rel" className="btn text small" onClick={() => h.release(t)}><Icon name="undo" size={16} /> החזרה ללוח</button>);
+    if (t.status === 'taken' && !mine && perms.isManager) out.push(<button key="rel" className="btn text small" onClick={() => h.release(t)}><Icon name="undo" size={16} /> החזרה ללוח</button>);
     if (t.status === 'done' && (mine || perms.canEdit(t))) out.push(<button key="re" className="btn text small" onClick={() => h.setDone(t, false)}><Icon name="undo" size={16} /> פתיחה מחדש</button>);
     if (perms.canEdit(t)) out.push(<button key="ed" className="btn text small" onClick={() => h.edit(t)}><Icon name="edit" size={16} /> עריכה</button>);
     if (perms.canDelete(t)) out.push(<button key="del" className="btn text small danger" onClick={() => h.remove(t)}><Icon name="delete" size={16} /> מחיקה</button>);
