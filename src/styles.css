@@ -1616,3 +1616,6 @@ button.author:hover, .title-link:hover { text-decoration: underline; }
   .tb-chats:not(.open) .tb-thread { display: none; }
   .tb-back { display: inline-flex; }
 }
+.tb-offer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 14px; background: var(--secondary-container); color: var(--on-primary-container); }
+.tb-radio { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.tb-radio input { margin-top: 4px; }

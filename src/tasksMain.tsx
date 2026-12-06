@@ -35,6 +35,9 @@ function TasksApp() {
   return <TaskBoardPage key={token} token={token} />;
 }
 
+// Only for showing notifications (see vite.config.ts); nothing is cached.
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./task-sw.js').catch(() => {});
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>

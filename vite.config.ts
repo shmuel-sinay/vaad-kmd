@@ -6,6 +6,23 @@ import react from '@vitejs/plugin-react';
 function tasksSite(): Plugin {
   return {
     name: 'tasks-site',
+    // A minimal service worker, only so phones can show notifications (they refuse `new Notification`).
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'task-sw.js',
+        source: `self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    for (const c of list) if ('focus' in c) return c.focus();
+    return self.clients.openWindow((e.notification.data && e.notification.data.url) || self.registration.scope);
+  }));
+});
+`,
+      });
+    },
     transformIndexHtml(html) {
       return html
         .replace(/<title>[^<]*<\/title>/, '<title>לוח משימות</title>')

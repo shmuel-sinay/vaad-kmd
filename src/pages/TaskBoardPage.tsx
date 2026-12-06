@@ -3,6 +3,7 @@ import { supabase } from '../supabase';
 import { clockTime, colorFor, dayLabel, errorText, initials, timeAgo } from '../lib/format';
 import Icon from '../components/Icon';
 import { Modal, useFeedback } from '../components/Feedback';
+import { askPermission, beep, getMode, getSound, notifySupported, permission, setMode, setSound, systemNotify, type NotifyMode } from '../lib/taskNotify';
 
 interface Info {
   title: string;
@@ -159,6 +160,25 @@ export default function TaskBoardPage({ token }: { token: string }) {
   const [inviting, setInviting] = useState<Task | null>(null);
   const [account, setAccount] = useState(false);
   const [chat, setChat] = useState<{ id: number; task: number | null } | null>(null);
+  // Notifications: what was already seen, and how many came while the tab was hidden.
+  const [notifyMode, setNotifyMode] = useState<NotifyMode>(getMode);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [offerDismissed, setOfferDismissed] = useState(() => store.get('task-notify-offer') === '1');
+  const seenLog = useRef<number | null>(null);
+  const seenUnread = useRef<number | null>(null);
+  const hiddenCount = useRef(0);
+  const ctx = useRef({ meId: null as number | null, nick: '', tab: 'board' as Tab, chat: null as { id: number } | null, mode: notifyMode, title: '' });
+  ctx.current = { meId: info?.my_id ?? null, nick: info?.my_nick ?? '', tab, chat, mode: notifyMode, title: info?.title ?? '' };
+  useEffect(() => {
+    const on = () => {
+      if (!document.hidden) {
+        hiddenCount.current = 0;
+        if (ctx.current.title) document.title = ctx.current.title;
+      }
+    };
+    document.addEventListener('visibilitychange', on);
+    return () => document.removeEventListener('visibilitychange', on);
+  }, []);
 
   const loadInfo = useCallback(async () => {
     const { data: d, error: e } = await supabase.rpc('task_board_info', { p_token: token, p_key: boardKey || null });
@@ -181,12 +201,70 @@ export default function TaskBoardPage({ token }: { token: string }) {
     setData(null);
   }
 
+  /** In the page when it is in view; a system notification and a count in the tab title when it is not. */
+  const alertUser = useCallback(
+    (title: string, body: string, tag: string) => {
+      if (document.hidden) {
+        hiddenCount.current += 1;
+        document.title = `(${hiddenCount.current}) ${ctx.current.title}`;
+        systemNotify(title, body, tag);
+      } else {
+        toast(body ? `${title}: ${body}` : title);
+      }
+      beep();
+    },
+    [toast],
+  );
+
+  /** Compares a fresh poll with what was already seen and announces what is new (never on the first load). */
+  const detect = useCallback(
+    async (d: Data) => {
+      const c = ctx.current;
+      const first = seenLog.current === null;
+      const fresh = first ? [] : d.log.filter((l) => l.id > seenLog.current!).reverse();
+      seenLog.current = Math.max(seenLog.current ?? 0, 0, ...d.log.map((l) => l.id));
+      const prevUnread = seenUnread.current;
+      seenUnread.current = d.unread;
+      if (first || c.mode === 'off') return;
+      let shown = 0;
+      let extra = 0;
+      for (const l of fresh) {
+        if (l.nick === c.nick) continue;
+        const [kind, target] = l.action.split(':');
+        const t = d.tasks.find((x) => x.id === l.task_id);
+        const mineTask = !!t && (t.assignee_id === c.meId || t.created_by === c.meId);
+        const relevant =
+          kind === 'added' ||
+          (kind === 'invited' && target === c.nick) ||
+          (['commented', 'took', 'done', 'released', 'accepted', 'declined', 'edited', 'reopened'].includes(kind) && mineTask);
+        if (!relevant && c.mode !== 'all') continue;
+        if (shown < 3) alertUser(c.title, logText(l), `log-${l.id}`);
+        else extra += 1;
+        shown += 1;
+      }
+      if (extra) alertUser(c.title, `ועוד ${extra} עדכונים בלוח`, 'log-more');
+      if (prevUnread !== null && d.unread > prevUnread) {
+        const { data: list } = await supabase.rpc('task_dm_list', { p_token: token, p_key: boardKey });
+        for (const cv of (list as Convo[]) ?? []) {
+          if (!cv.unread || cv.last_mine) continue;
+          if (!document.hidden && c.tab === 'chats' && c.chat?.id === cv.other_id) continue;
+          const who = d.people.find((p) => p.id === cv.other_id)?.nick ?? '';
+          alertUser(`הודעה מ${who}`, cv.last_body, `dm-${cv.other_id}`);
+        }
+      }
+    },
+    [token, boardKey, alertUser],
+  );
+
   const load = useCallback(async () => {
     const { data: d } = await supabase.rpc('task_board_data', { p_token: token, p_key: boardKey });
     if (d === null) return logout();
-    if (d) setData(d as Data);
+    if (d) {
+      setData(d as Data);
+      detect(d as Data);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, boardKey]);
+  }, [token, boardKey, detect]);
   useEffect(() => {
     if (!joined) return;
     load();
@@ -275,6 +353,9 @@ export default function TaskBoardPage({ token }: { token: string }) {
           <span className="brand-name">{info.title}</span>
         </div>
         <span className="grow" />
+        <button className="icon-btn" onClick={() => setBellOpen(true)} title="התראות" aria-label="התראות">
+          <Icon name={notifyMode === 'off' ? 'notifications_off' : 'notifications'} size={22} />
+        </button>
         <button className="chip-btn" onClick={() => setAccount(true)} title="החשבון שלי בלוח">
           {isManager && <Icon name="shield_person" size={16} />} {nick}
         </button>
@@ -296,6 +377,14 @@ export default function TaskBoardPage({ token }: { token: string }) {
             <button className={tab === 'log' ? 'on' : ''} onClick={() => setTab('log')} role="tab"><Icon name="schedule" size={20} /> פעילות</button>
           </nav>
           <div className="tb-body">
+            {notifySupported() && permission() === 'default' && notifyMode !== 'off' && !offerDismissed && (
+              <div className="tb-offer">
+                <Icon name="notifications" size={20} />
+                <span className="grow">לקבל התראה כשכותבים לך, מזמינים אותך או נוספת משימה, גם כשהלשונית ברקע?</span>
+                <button className="btn filled small" onClick={async () => { await askPermission(); setOfferDismissed(true); store.set('task-notify-offer', '1'); }}>הפעלת התראות</button>
+                <button className="btn text small" onClick={() => { setOfferDismissed(true); store.set('task-notify-offer', '1'); }}>לא עכשיו</button>
+              </div>
+            )}
             {!data ? (
               <div className="spinner" />
             ) : tab === 'board' ? (
@@ -353,6 +442,7 @@ export default function TaskBoardPage({ token }: { token: string }) {
       {task && <TaskDialog t={task} token={token} boardKey={boardKey} nickOf={nickOf} perms={perms} h={handlers} invites={data?.invites ?? []} onClose={() => setOpenTask(null)} onChanged={load} />}
       {editing && <EditDialog task={editing === 'new' ? null : editing} act={act} onClose={() => setEditing(null)} />}
       {inviting && <InviteDialog t={inviting} people={data?.people ?? []} meId={meId!} act={act} onClose={() => setInviting(null)} />}
+      {bellOpen && <NotifyDialog mode={notifyMode} onMode={(m) => { setMode(m); setNotifyMode(m); }} onClose={() => setBellOpen(false)} />}
       {account && <AccountDialog nick={nick} act={act} onClose={() => setAccount(false)} onLogout={logout} onRenamed={loadInfo} />}
     </div>
   );
@@ -981,5 +1071,39 @@ function DmThread({ token, boardKey, other, nick, taskId, tasks, onBack, onOpenT
         </div>
       </form>
     </div>
+  );
+}
+
+function NotifyDialog({ mode, onMode, onClose }: { mode: NotifyMode; onMode: (m: NotifyMode) => void; onClose: () => void }) {
+  const [perm, setPerm] = useState(permission);
+  const [sound, setSoundState] = useState(getSound);
+  const options: { id: NotifyMode; label: string; hint: string }[] = [
+    { id: 'mine', label: 'מה שקשור אליי', hint: 'הודעות פרטיות, הזמנות אליי, משימות חדשות, ושינויים ותגובות במשימות שלי או שיצרתי.' },
+    { id: 'all', label: 'הכל', hint: 'כל פעולה בלוח של כל אחד.' },
+    { id: 'off', label: 'כבוי', hint: 'בלי התראות בכלל.' },
+  ];
+  return (
+    <Modal title="התראות" onClose={onClose}>
+      <div className="form-stack">
+        {options.map((o) => (
+          <label key={o.id} className="tb-radio">
+            <input type="radio" name="notify" checked={mode === o.id} onChange={() => onMode(o.id)} />
+            <span><b>{o.label}</b><br /><span className="muted small">{o.hint}</span></span>
+          </label>
+        ))}
+        <label className="row gap"><input type="checkbox" checked={sound} onChange={(e) => { setSound(e.target.checked); setSoundState(e.target.checked); if (e.target.checked) beep(); }} /> <span>צליל קצר עם כל התראה</span></label>
+        {perm === 'default' && (
+          <button className="btn tonal" onClick={async () => setPerm(await askPermission())}><Icon name="notifications" size={18} /> אישור התראות מערכת בדפדפן</button>
+        )}
+        {perm === 'denied' && <p className="alert error small">הדפדפן חוסם התראות מהאתר הזה. אפשר לשחרר את זה בהגדרות האתר (סמל המנעול ליד הכתובת). עד אז ההתראות יופיעו רק בתוך הדף.</p>}
+        {perm === 'unsupported' && <p className="muted small">הדפדפן הזה לא תומך בהתראות מערכת. ההתראות יופיעו בתוך הדף.</p>}
+        <p className="muted small">
+          ההתראות עובדות כל עוד האתר פתוח, גם בלשונית אחרת או כשהחלון ממוזער (בלשונית ברקע הן יכולות להתעכב עד דקה). כשהאתר סגור לגמרי לא מגיעות התראות.
+        </p>
+      </div>
+      <div className="dialog-actions">
+        <button className="btn filled" onClick={onClose}>סגירה</button>
+      </div>
+    </Modal>
   );
 }
