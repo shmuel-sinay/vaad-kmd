@@ -17,6 +17,7 @@ import FeedbackAdmin from '../components/FeedbackAdmin';
 import AdminStats from '../components/AdminStats';
 import GuestViewAdmin from '../components/GuestViewAdmin';
 import SideChatsAdmin from '../components/SideChatsAdmin';
+import TaskBoardsAdmin from '../components/TaskBoardsAdmin';
 import AiKeysAdmin from '../components/AiKeysAdmin';
 import SenderReports from '../components/SenderReports';
 import MemberKeysAdmin from '../components/MemberKeys';
@@ -25,7 +26,7 @@ import AiPromptsAdmin from '../components/AiPromptsAdmin';
 import ModerationPage from './ModerationPage';
 import { WaitingChatDialog } from '../components/WaitingChat';
 
-type Tab = 'members' | 'preapproved' | 'anonymous' | 'rooms' | 'media' | 'owner' | 'feedback' | 'stats' | 'guest' | 'ai' | 'sender' | 'moderation' | 'prompts' | 'side';
+type Tab = 'members' | 'preapproved' | 'anonymous' | 'rooms' | 'media' | 'owner' | 'feedback' | 'stats' | 'guest' | 'ai' | 'sender' | 'moderation' | 'prompts' | 'side' | 'tasks';
 type ProfilePatch = Partial<Pick<Profile, 'status' | 'role' | 'accept_anonymous' | 'can_send_anonymous' | 'join_seen'>>;
 
 export default function AdminPage() {
@@ -190,6 +191,11 @@ export default function AdminPage() {
           {isOwner && (
             <button className={tab === 'side' ? 'on' : ''} onClick={() => setTab('side')} role="tab">
               <Icon name="link" size={20} /> צ'אט זמני
+            </button>
+          )}
+          {isOwner && (
+            <button className={tab === 'tasks' ? 'on' : ''} onClick={() => setTab('tasks')} role="tab">
+              <Icon name="checklist" size={20} /> לוח משימות
             </button>
           )}
           {isOwner && (
@@ -382,6 +388,7 @@ export default function AdminPage() {
         {tab === 'stats' && <AdminStats />}
         {tab === 'guest' && isOwner && <GuestViewAdmin />}
         {tab === 'side' && isOwner && <SideChatsAdmin />}
+        {tab === 'tasks' && isOwner && <TaskBoardsAdmin />}
         {tab === 'ai' && isOwner && <><AiKeysAdmin /><ClaudeKeyAdmin /><MemberKeysAdmin /></>}
         {tab === 'sender' && isOwner && <SenderReports />}
         {tab === 'prompts' && isOwner && <AiPromptsAdmin />}

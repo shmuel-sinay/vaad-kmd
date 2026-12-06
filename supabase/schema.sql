@@ -2263,7 +2263,7 @@ begin
   truncate feedback_messages, message_reports, mute_log, scheduled_messages, room_mutes, push_queue, push_subscriptions, push_prefs,
     quiz_guesses, quote_quizzes, confession_comments, confession_reactions, confessions, events, email_queue, email_prefs, nickname_votes, nicknames, birthday_posts, birthdays, feedback, poll_votes, poll_options, polls, dm_reactions, dm_messages, dm_participants, dm_conversations, reactions, message_likes, stars,
     anon_authors, wall_posts, channel_reads, messages, channels, preapproved_emails, roster restart identity cascade;
-  foreach t in array array['thread_likes', 'thread_reads', 'threads', 'side_messages', 'side_chat_people', 'side_chats', 'waiting_mail', 'phone_callers', 'phone_listeners', 'phone_seen', 'phone_ids', 'phone_login_fails', 'phone_tzintuks'] loop
+  foreach t in array array['thread_likes', 'thread_reads', 'threads', 'task_dms', 'task_log', 'task_comments', 'task_invites', 'tasks', 'task_people', 'task_boards', 'side_messages', 'side_chat_people', 'side_chats', 'waiting_mail', 'phone_callers', 'phone_listeners', 'phone_seen', 'phone_ids', 'phone_login_fails', 'phone_tzintuks'] loop
     if to_regclass('public.' || t) is not null then execute format('truncate %I cascade', t); end if;
   end loop;
   delete from auth.users where id is not null;  -- Supabase rejects a DELETE without WHERE
@@ -3782,6 +3782,514 @@ revoke execute on function side_chat_info(text, text), side_chat_join(text, text
   side_chat_messages(text, text, bigint), side_chat_image(text, text, bigint), side_chat_send(text, text, text, text) from public;
 grant execute on function side_chat_info(text, text), side_chat_join(text, text, text, text), side_chat_rename(text, text, text),
   side_chat_messages(text, text, bigint), side_chat_image(text, text, bigint), side_chat_send(text, text, text, text) to anon, authenticated;
+
+-- ---------- Task boards (by secret link, standalone like side chats) ----------
+-- The owner opens a task board behind a secret link (#/t/<token>). The page leads nowhere else on the site, and nobody
+-- needs a site account: everyone joins with a nickname (unique on the board) and a personal code, so the same nick + code
+-- logs him back in on any device. Joining returns a key (kept in the browser) that every call carries.
+-- On the board: anyone adds tasks; "I'll take it" puts a task on his own page; he can release it, mark it done, or invite
+-- someone else to do it (the other side accepts or declines); comments; a who-is-responsible overview; activity log; points.
+-- Managers (the person who joined as the site owner, or whom a manager promoted) may edit/delete any task and remove people.
+-- RLS on, no policies: only the task_* functions below.
+create table if not exists task_boards (
+  id          bigint generated always as identity primary key,
+  token       text not null unique,
+  title       text not null,
+  created_by  uuid references profiles on delete set null,
+  created_at  timestamptz not null default now(),
+  mode        text not null default 'open' check (mode in ('open', 'code')),
+  access_code text
+);
+
+create table if not exists task_people (
+  id          bigint generated always as identity primary key,
+  board_id    bigint not null references task_boards on delete cascade,
+  key         text not null unique,
+  nick        text not null check (char_length(nick) between 1 and 30),
+  pin_hash    text not null,
+  is_manager  boolean not null default false,
+  fails       int not null default 0,
+  fail_at     timestamptz,
+  created_at  timestamptz not null default now(),
+  seen_at     timestamptz not null default now()
+);
+create unique index if not exists task_people_nick_idx on task_people (board_id, lower(nick));
+
+create table if not exists tasks (
+  id           bigint generated always as identity primary key,
+  board_id     bigint not null references task_boards on delete cascade,
+  title        text not null check (char_length(title) between 1 and 120),
+  body         text not null default '' check (char_length(body) <= 2000),
+  priority     text not null default 'normal' check (priority in ('normal', 'urgent')),
+  due_date     date,
+  created_by   bigint references task_people on delete set null,
+  creator_nick text not null,
+  assignee_id  bigint references task_people on delete set null,
+  status       text not null default 'open' check (status in ('open', 'taken', 'done')),
+  created_at   timestamptz not null default now(),
+  taken_at     timestamptz,
+  done_at      timestamptz,
+  done_by      bigint references task_people on delete set null
+);
+create index if not exists tasks_board_idx on tasks (board_id, id);
+
+create table if not exists task_invites (
+  id          bigint generated always as identity primary key,
+  task_id     bigint not null references tasks on delete cascade,
+  from_id     bigint references task_people on delete cascade,
+  to_id       bigint not null references task_people on delete cascade,
+  note        text not null default '' check (char_length(note) <= 300),
+  status      text not null default 'pending' check (status in ('pending', 'accepted', 'declined')),
+  created_at  timestamptz not null default now(),
+  answered_at timestamptz
+);
+create unique index if not exists task_invites_pending_idx on task_invites (task_id, to_id) where status = 'pending';
+
+create table if not exists task_comments (
+  id          bigint generated always as identity primary key,
+  task_id     bigint not null references tasks on delete cascade,
+  person_id   bigint references task_people on delete set null,
+  nick        text not null,
+  body        text not null check (char_length(body) between 1 and 1000),
+  created_at  timestamptz not null default now()
+);
+create index if not exists task_comments_task_idx on task_comments (task_id, id);
+
+create table if not exists task_log (
+  id          bigint generated always as identity primary key,
+  board_id    bigint not null references task_boards on delete cascade,
+  task_id     bigint references tasks on delete set null,
+  nick        text not null,
+  action      text not null,
+  task_title  text,
+  created_at  timestamptz not null default now()
+);
+create index if not exists task_log_board_idx on task_log (board_id, id);
+
+alter table task_boards enable row level security;
+alter table task_people enable row level security;
+alter table tasks enable row level security;
+alter table task_invites enable row level security;
+alter table task_comments enable row level security;
+alter table task_log enable row level security;
+revoke all on task_boards, task_people, tasks, task_invites, task_comments, task_log from anon, authenticated;
+
+-- The person behind a key (null row when the key is wrong or he was removed). Every call refreshes "last seen".
+create or replace function task_me(p_token text, p_key text) returns task_people
+language sql stable security definer set search_path = public as $$
+  select p.* from task_people p join task_boards b on b.id = p.board_id where b.token = p_token and p.key = p_key;
+$$;
+
+create or replace function task_need(p_token text, p_key text) returns task_people
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_me(p_token, p_key);
+begin
+  if me.id is null then raise exception 'צריך להתחבר שוב ללוח' using errcode = '42501'; end if;
+  return me;
+end $$;
+
+create or replace function task_note(p_board bigint, p_task bigint, p_nick text, p_action text, p_title text) returns void
+language sql security definer set search_path = public as $$
+  insert into task_log (board_id, task_id, nick, action, task_title) values (p_board, p_task, p_nick, p_action, p_title);
+  delete from task_log where board_id = p_board and id <= (select id from task_log where board_id = p_board order by id desc offset 500 limit 1);
+$$;
+
+-- Owner (site admin side): open, list, change entry, close.
+create or replace function task_board_create(p_title text, p_mode text default 'open', p_code text default null) returns text
+language plpgsql security definer set search_path = public as $$
+declare tok text;
+begin
+  if not is_owner() then raise exception 'רק מנהל-העל' using errcode = '42501'; end if;
+  if coalesce(trim(p_title), '') = '' then raise exception 'צריך שם ללוח'; end if;
+  if p_mode not in ('open', 'code') then raise exception 'סוג כניסה לא מוכר'; end if;
+  if p_mode = 'code' and char_length(coalesce(trim(p_code), '')) < 4 then raise exception 'קוד הכניסה צריך לפחות 4 תווים'; end if;
+  tok := translate(encode(extensions.gen_random_bytes(18), 'base64'), '+/=', '-_');
+  insert into task_boards (token, title, created_by, mode, access_code)
+    values (tok, left(trim(p_title), 60), auth.uid(), p_mode, case when p_mode = 'code' then trim(p_code) end);
+  return tok;
+end $$;
+
+create or replace function task_board_set_access(p_id bigint, p_mode text, p_code text default null) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not is_owner() then raise exception 'רק מנהל-העל' using errcode = '42501'; end if;
+  if p_mode not in ('open', 'code') then raise exception 'סוג כניסה לא מוכר'; end if;
+  if p_mode = 'code' and char_length(coalesce(trim(p_code), '')) < 4 then raise exception 'קוד הכניסה צריך לפחות 4 תווים'; end if;
+  update task_boards set mode = p_mode, access_code = case when p_mode = 'code' then trim(p_code) end where id = p_id;
+end $$;
+
+create or replace function task_board_list()
+returns table (id bigint, token text, title text, created_at timestamptz, mode text, access_code text, people bigint, open_tasks bigint, done_tasks bigint)
+language sql stable security definer set search_path = public as $$
+  select b.id, b.token, b.title, b.created_at, b.mode, b.access_code,
+         (select count(*) from task_people p where p.board_id = b.id),
+         (select count(*) from tasks t where t.board_id = b.id and t.status <> 'done'),
+         (select count(*) from tasks t where t.board_id = b.id and t.status = 'done')
+    from task_boards b where is_owner() order by b.id desc;
+$$;
+
+create or replace function task_board_close(p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not is_owner() then raise exception 'רק מנהל-העל' using errcode = '42501'; end if;
+  delete from task_boards where id = p_id;
+end $$;
+
+-- Visitors: the entry screen (never the code) plus his own nick when the key is good.
+create or replace function task_board_info(p_token text, p_key text default null)
+returns table (title text, mode text, people int, my_id bigint, my_nick text, is_manager boolean)
+language plpgsql security definer set search_path = public as $$
+begin
+  update task_people set seen_at = now() where key = p_key and seen_at < now() - interval '1 minute';
+  return query select b.title, b.mode, (select count(*)::int from task_people p where p.board_id = b.id), me.id, me.nick, coalesce(me.is_manager, false)
+    from task_boards b left join task_people me on me.board_id = b.id and me.key = p_key
+   where b.token = p_token;
+end $$;
+
+-- Joining / logging in: a new nick creates a user with that code; an existing nick needs its code (5 wrong in 15 minutes
+-- lock the nick for 15 minutes). Returns the key, or null for a wrong board code / personal code.
+create or replace function task_board_join(p_token text, p_nick text, p_pin text, p_code text default null) returns text
+language plpgsql security definer set search_path = public as $$
+declare b task_boards; nk text := left(regexp_replace(trim(coalesce(p_nick, '')), '\s+', ' ', 'g'), 30); pin text := trim(coalesce(p_pin, ''));
+        p task_people; k text;
+begin
+  select * into b from task_boards where token = p_token;
+  if b.id is null then raise exception 'הלוח הזה נסגר או שהקישור שגוי'; end if;
+  if nk = '' then raise exception 'צריך כינוי'; end if;
+  if char_length(pin) < 4 then raise exception 'הקוד האישי צריך לפחות 4 תווים'; end if;
+  if not is_owner() and b.mode = 'code' and lower(trim(coalesce(p_code, ''))) <> lower(b.access_code) then
+    perform pg_sleep(0.5);
+    return null;
+  end if;
+  select * into p from task_people where board_id = b.id and lower(nick) = lower(nk);
+  if p.id is not null then
+    if p.fails >= 5 and p.fail_at > now() - interval '15 minutes' then
+      raise exception 'יותר מדי ניסיונות שגויים לכינוי הזה. נסו שוב בעוד רבע שעה';
+    end if;
+    if extensions.crypt(pin, p.pin_hash) <> p.pin_hash then
+      update task_people set fails = case when fail_at > now() - interval '15 minutes' then fails + 1 else 1 end, fail_at = now() where id = p.id;
+      perform pg_sleep(0.5);
+      return null;
+    end if;
+    update task_people set fails = 0, fail_at = null, seen_at = now(), is_manager = is_manager or is_owner() where id = p.id;
+    return p.key;
+  end if;
+  if (select count(*) from task_people where board_id = b.id and created_at > now() - interval '10 minutes') >= 30 then
+    raise exception 'יותר מדי הצטרפויות בזמן קצר, נסו שוב בעוד כמה דקות';
+  end if;
+  k := translate(encode(extensions.gen_random_bytes(24), 'base64'), '+/=', '-_');
+  insert into task_people (board_id, key, nick, pin_hash, is_manager)
+    values (b.id, k, nk, extensions.crypt(pin, extensions.gen_salt('bf', 6)), is_owner());
+  perform task_note(b.id, null, nk, 'joined', null);
+  return k;
+end $$;
+
+-- Everything the page shows, in one poll.
+create or replace function task_board_data(p_token text, p_key text) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare me task_people := task_me(p_token, p_key);
+begin
+  if me.id is null then return null; end if;
+  return jsonb_build_object(
+    'people', coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'nick', p.nick, 'is_manager', p.is_manager, 'seen_at', p.seen_at, 'created_at', p.created_at,
+        'done', (select count(*) from tasks t where t.assignee_id = p.id and t.status = 'done'),
+        'active', (select count(*) from tasks t where t.assignee_id = p.id and t.status = 'taken'),
+        'created', (select count(*) from tasks t where t.created_by = p.id)) order by lower(p.nick))
+      from task_people p where p.board_id = me.board_id), '[]'),
+    'tasks', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'body', t.body, 'priority', t.priority, 'due_date', t.due_date,
+        'created_by', t.created_by, 'creator_nick', t.creator_nick, 'assignee_id', t.assignee_id, 'status', t.status,
+        'created_at', t.created_at, 'taken_at', t.taken_at, 'done_at', t.done_at,
+        'comments', (select count(*) from task_comments c where c.task_id = t.id)) order by t.id desc)
+      from tasks t where t.board_id = me.board_id), '[]'),
+    'invites', coalesce((select jsonb_agg(jsonb_build_object('id', i.id, 'task_id', i.task_id, 'from_id', i.from_id, 'to_id', i.to_id, 'note', i.note,
+        'status', i.status, 'created_at', i.created_at) order by i.id desc)
+      from task_invites i join tasks t on t.id = i.task_id
+     where t.board_id = me.board_id and (i.from_id = me.id or i.to_id = me.id) and (i.status = 'pending' or i.answered_at > now() - interval '3 days')), '[]'),
+    'unread', (select count(*) from task_dms d where d.to_id = me.id and d.read_at is null),
+    'log', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'task_id', l.task_id, 'nick', l.nick, 'action', l.action, 'task_title', l.task_title, 'created_at', l.created_at) order by l.id desc)
+      from (select * from task_log where board_id = me.board_id order by id desc limit 80) l), '[]'));
+end $$;
+
+create or replace function task_add(p_token text, p_key text, p_title text, p_body text default '', p_priority text default 'normal', p_due date default null)
+returns bigint
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); tid bigint;
+begin
+  if coalesce(trim(p_title), '') = '' then raise exception 'צריך כותרת למשימה'; end if;
+  if (select count(*) from tasks where board_id = me.board_id and created_at > now() - interval '10 minutes') >= 60 then
+    raise exception 'יותר מדי משימות בזמן קצר, חכו קצת';
+  end if;
+  insert into tasks (board_id, title, body, priority, due_date, created_by, creator_nick)
+    values (me.board_id, left(trim(p_title), 120), left(trim(coalesce(p_body, '')), 2000),
+            case when p_priority = 'urgent' then 'urgent' else 'normal' end, p_due, me.id, me.nick)
+    returning id into tid;
+  perform task_note(me.board_id, tid, me.nick, 'added', left(trim(p_title), 120));
+  return tid;
+end $$;
+
+-- The task as seen by this person (raises when it is not on his board).
+create or replace function task_get(me task_people, p_task bigint) returns tasks
+language plpgsql security definer set search_path = public as $$
+declare t tasks;
+begin
+  select * into t from tasks where id = p_task and board_id = me.board_id for update;
+  if t.id is null then raise exception 'המשימה לא נמצאה'; end if;
+  return t;
+end $$;
+
+create or replace function task_edit(p_token text, p_key text, p_task bigint, p_title text, p_body text, p_priority text, p_due date)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if not (me.is_manager or t.created_by = me.id or t.assignee_id = me.id) then raise exception 'רק מי שיצר את המשימה, מי שלקח אותה או מנהל הלוח' using errcode = '42501'; end if;
+  if coalesce(trim(p_title), '') = '' then raise exception 'צריך כותרת למשימה'; end if;
+  update tasks set title = left(trim(p_title), 120), body = left(trim(coalesce(p_body, '')), 2000),
+         priority = case when p_priority = 'urgent' then 'urgent' else 'normal' end, due_date = p_due
+   where id = t.id;
+  perform task_note(me.board_id, t.id, me.nick, 'edited', left(trim(p_title), 120));
+end $$;
+
+create or replace function task_delete(p_token text, p_key text, p_task bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if not (me.is_manager or t.created_by = me.id) then raise exception 'רק מי שיצר את המשימה או מנהל הלוח' using errcode = '42501'; end if;
+  delete from tasks where id = t.id;
+  perform task_note(me.board_id, null, me.nick, 'deleted', t.title);
+end $$;
+
+-- "I'll take it": only a free task. Pending invitations for it are closed.
+create or replace function task_take(p_token text, p_key text, p_task bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if t.status = 'done' then raise exception 'המשימה כבר בוצעה'; end if;
+  if t.assignee_id is not null and t.assignee_id <> me.id then raise exception 'מישהו אחר כבר לקח את המשימה'; end if;
+  update tasks set assignee_id = me.id, status = 'taken', taken_at = now() where id = t.id;
+  update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending' and to_id <> me.id;
+  update task_invites set status = 'accepted', answered_at = now() where task_id = t.id and status = 'pending' and to_id = me.id;
+  perform task_note(me.board_id, t.id, me.nick, 'took', t.title);
+end $$;
+
+create or replace function task_release(p_token text, p_key text, p_task bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if not (t.assignee_id = me.id or me.is_manager) then raise exception 'רק מי שלקח את המשימה או מנהל הלוח' using errcode = '42501'; end if;
+  update tasks set assignee_id = null, status = 'open', taken_at = null, done_at = null, done_by = null where id = t.id;
+  perform task_note(me.board_id, t.id, me.nick, 'released', t.title);
+end $$;
+
+-- Done (or undone). A free task marked done counts for whoever marked it.
+create or replace function task_set_done(p_token text, p_key text, p_task bigint, p_done boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if not (t.assignee_id = me.id or me.is_manager or (t.assignee_id is null and t.created_by = me.id)) then
+    raise exception 'רק מי שלקח את המשימה או מנהל הלוח' using errcode = '42501';
+  end if;
+  if p_done then
+    update tasks set status = 'done', done_at = now(), done_by = me.id, assignee_id = coalesce(assignee_id, me.id), taken_at = coalesce(taken_at, now()) where id = t.id;
+    update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending';
+    perform task_note(me.board_id, t.id, me.nick, 'done', t.title);
+  else
+    update tasks set status = case when assignee_id is null then 'open' else 'taken' end, done_at = null, done_by = null where id = t.id;
+    perform task_note(me.board_id, t.id, me.nick, 'reopened', t.title);
+  end if;
+end $$;
+
+-- Inviting someone to do a task: anyone may invite to a free task; a taken one only its holder (a hand-over), its creator or a manager.
+create or replace function task_invite(p_token text, p_key text, p_task bigint, p_to bigint, p_note text default '') returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task); toname text;
+begin
+  if t.status = 'done' then raise exception 'המשימה כבר בוצעה'; end if;
+  if p_to = me.id then raise exception 'אי אפשר להזמין את עצמך. פשוט קח את המשימה'; end if;
+  if t.assignee_id = p_to then raise exception 'הוא כבר אחראי על המשימה'; end if;
+  select nick into toname from task_people where id = p_to and board_id = me.board_id;
+  if toname is null then raise exception 'המשתמש לא נמצא בלוח'; end if;
+  if t.assignee_id is not null and not (t.assignee_id = me.id or t.created_by = me.id or me.is_manager) then
+    raise exception 'המשימה כבר בידי מישהו אחר' using errcode = '42501';
+  end if;
+  if (select count(*) from task_invites where from_id = me.id and created_at > now() - interval '1 hour') >= 40 then
+    raise exception 'יותר מדי הזמנות בשעה האחרונה';
+  end if;
+  insert into task_invites (task_id, from_id, to_id, note) values (t.id, me.id, p_to, left(trim(coalesce(p_note, '')), 300))
+    on conflict (task_id, to_id) where status = 'pending' do update set from_id = excluded.from_id, note = excluded.note, created_at = now();
+  perform task_note(me.board_id, t.id, me.nick, 'invited:' || toname, t.title);
+end $$;
+
+-- Accepting takes the task if it is free, or was held by the one who invited (or the inviter is its creator / a manager).
+create or replace function task_invite_answer(p_token text, p_key text, p_invite bigint, p_accept boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); i task_invites; t tasks; inviter task_people;
+begin
+  select * into i from task_invites where id = p_invite and to_id = me.id and status = 'pending' for update;
+  if i.id is null then raise exception 'ההזמנה כבר לא בתוקף'; end if;
+  t := task_get(me, i.task_id);
+  select * into inviter from task_people where id = i.from_id;
+  if not p_accept then
+    update task_invites set status = 'declined', answered_at = now() where id = i.id;
+    perform task_note(me.board_id, t.id, me.nick, 'declined', t.title);
+    return;
+  end if;
+  if t.status = 'done' then raise exception 'המשימה כבר בוצעה'; end if;
+  if t.assignee_id is not null and t.assignee_id <> me.id
+     and not (t.assignee_id = i.from_id or t.created_by = i.from_id or coalesce(inviter.is_manager, false)) then
+    raise exception 'מישהו אחר כבר לקח את המשימה בינתיים';
+  end if;
+  update tasks set assignee_id = me.id, status = 'taken', taken_at = now() where id = t.id;
+  update task_invites set status = 'accepted', answered_at = now() where id = i.id;
+  update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending';
+  perform task_note(me.board_id, t.id, me.nick, 'accepted', t.title);
+end $$;
+
+create or replace function task_invite_cancel(p_token text, p_key text, p_invite bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  delete from task_invites where id = p_invite and from_id = me.id and status = 'pending';
+end $$;
+
+create or replace function task_comments_list(p_token text, p_key text, p_task bigint)
+returns table (id bigint, person_id bigint, nick text, body text, created_at timestamptz, mine boolean)
+language sql stable security definer set search_path = public as $$
+  select c.id, c.person_id, c.nick, c.body, c.created_at, c.person_id = me.id
+    from task_comments c join tasks t on t.id = c.task_id join task_me(p_token, p_key) me on me.board_id = t.board_id
+   where me.id is not null and c.task_id = p_task order by c.id;
+$$;
+
+create or replace function task_comment(p_token text, p_key text, p_task bigint, p_body text) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+begin
+  if coalesce(trim(p_body), '') = '' then raise exception 'התגובה ריקה'; end if;
+  if (select count(*) from task_comments where person_id = me.id and created_at > now() - interval '1 minute') >= 15 then
+    raise exception 'יותר מדי תגובות בדקה, חכו רגע';
+  end if;
+  insert into task_comments (task_id, person_id, nick, body) values (t.id, me.id, me.nick, left(trim(p_body), 1000));
+  perform task_note(me.board_id, t.id, me.nick, 'commented', t.title);
+end $$;
+
+create or replace function task_rename(p_token text, p_key text, p_nick text) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); nk text := left(regexp_replace(trim(coalesce(p_nick, '')), '\s+', ' ', 'g'), 30);
+begin
+  if nk = '' then raise exception 'צריך כינוי'; end if;
+  if exists (select 1 from task_people where board_id = me.board_id and lower(nick) = lower(nk) and id <> me.id) then
+    raise exception 'הכינוי הזה כבר תפוס בלוח';
+  end if;
+  update task_people set nick = nk where id = me.id;
+  update tasks set creator_nick = nk where created_by = me.id;
+  update task_comments set nick = nk where person_id = me.id;
+end $$;
+
+create or replace function task_set_pin(p_token text, p_key text, p_pin text) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  if char_length(trim(coalesce(p_pin, ''))) < 4 then raise exception 'הקוד האישי צריך לפחות 4 תווים'; end if;
+  update task_people set pin_hash = extensions.crypt(trim(p_pin), extensions.gen_salt('bf', 6)) where id = me.id;
+end $$;
+
+-- Board managers: remove someone (his tasks go back to the board, his comments stay under his nick), promote/demote.
+create or replace function task_person_remove(p_token text, p_key text, p_person bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); nk text;
+begin
+  if not me.is_manager then raise exception 'רק מנהל הלוח' using errcode = '42501'; end if;
+  if p_person = me.id then raise exception 'אי אפשר להסיר את עצמך'; end if;
+  select nick into nk from task_people where id = p_person and board_id = me.board_id;
+  if nk is null then raise exception 'המשתמש לא נמצא בלוח'; end if;
+  update tasks set status = 'open', taken_at = null where assignee_id = p_person and status = 'taken';
+  delete from task_people where id = p_person;
+  perform task_note(me.board_id, null, me.nick, 'removed:' || nk, null);
+end $$;
+
+create or replace function task_person_manager(p_token text, p_key text, p_person bigint, p_on boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  if not me.is_manager then raise exception 'רק מנהל הלוח' using errcode = '42501'; end if;
+  if p_person = me.id and not p_on then raise exception 'אי אפשר להוריד את עצמך מניהול'; end if;
+  update task_people set is_manager = coalesce(p_on, false) where id = p_person and board_id = me.board_id;
+end $$;
+
+-- Private chats between two people on a board (e.g. to clarify a task; a message may point to a task).
+create table if not exists task_dms (
+  id          bigint generated always as identity primary key,
+  board_id    bigint not null references task_boards on delete cascade,
+  from_id     bigint references task_people on delete set null,
+  to_id       bigint references task_people on delete set null,
+  task_id     bigint references tasks on delete set null,
+  body        text not null check (char_length(body) between 1 and 2000),
+  created_at  timestamptz not null default now(),
+  read_at     timestamptz
+);
+create index if not exists task_dms_pair_idx on task_dms (board_id, least(from_id, to_id), greatest(from_id, to_id), id);
+create index if not exists task_dms_to_idx on task_dms (to_id) where read_at is null;
+alter table task_dms enable row level security;
+revoke all on task_dms from anon, authenticated;
+
+-- My conversations: the other side, the last line and how many I have not read.
+create or replace function task_dm_list(p_token text, p_key text)
+returns table (other_id bigint, last_body text, last_at timestamptz, last_mine boolean, unread int)
+language sql stable security definer set search_path = public as $$
+  with me as (select * from task_me(p_token, p_key)),
+  mine as (
+    select d.*, case when d.from_id = me.id then d.to_id else d.from_id end as other
+      from task_dms d, me where me.id is not null and d.board_id = me.board_id and (d.from_id = me.id or d.to_id = me.id))
+  select distinct on (m.other) m.other, m.body, m.created_at, m.from_id = (select id from me),
+         (select count(*)::int from mine u where u.other = m.other and u.to_id = (select id from me) and u.read_at is null)
+    from mine m where m.other is not null order by m.other, m.id desc;
+$$;
+
+create or replace function task_dm_messages(p_token text, p_key text, p_other bigint, p_after bigint default 0)
+returns table (id bigint, mine boolean, body text, task_id bigint, created_at timestamptz, read_at timestamptz)
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  update task_dms d set read_at = now() where d.board_id = me.board_id and d.to_id = me.id and d.from_id = p_other and d.read_at is null;
+  return query select d.id, d.from_id = me.id, d.body, d.task_id, d.created_at, d.read_at from task_dms d
+   where d.board_id = me.board_id and ((d.from_id = me.id and d.to_id = p_other) or (d.from_id = p_other and d.to_id = me.id))
+     and d.id > coalesce(p_after, 0)
+   order by d.id limit 500;
+end $$;
+
+create or replace function task_dm_send(p_token text, p_key text, p_to bigint, p_body text, p_task bigint default null) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); mid bigint;
+begin
+  if coalesce(trim(p_body), '') = '' then raise exception 'ההודעה ריקה'; end if;
+  if p_to = me.id then raise exception 'אי אפשר לכתוב לעצמך'; end if;
+  if not exists (select 1 from task_people where id = p_to and board_id = me.board_id) then raise exception 'המשתמש לא נמצא בלוח'; end if;
+  if p_task is not null and not exists (select 1 from tasks where id = p_task and board_id = me.board_id) then raise exception 'המשימה לא נמצאה'; end if;
+  if (select count(*) from task_dms where from_id = me.id and created_at > now() - interval '1 minute') >= 30 then
+    raise exception 'יותר מדי הודעות בדקה, חכו רגע';
+  end if;
+  insert into task_dms (board_id, from_id, to_id, task_id, body) values (me.board_id, me.id, p_to, p_task, left(trim(p_body), 2000)) returning id into mid;
+  return mid;
+end $$;
+
+revoke execute on function task_dm_list(text, text), task_dm_messages(text, text, bigint, bigint), task_dm_send(text, text, bigint, text, bigint) from public;
+grant execute on function task_dm_list(text, text), task_dm_messages(text, text, bigint, bigint), task_dm_send(text, text, bigint, text, bigint) to anon, authenticated;
+
+revoke execute on function task_me(text, text), task_need(text, text), task_note(bigint, bigint, text, text, text), task_get(task_people, bigint) from anon, authenticated, public;
+revoke execute on function task_board_create(text, text, text), task_board_set_access(bigint, text, text), task_board_list(), task_board_close(bigint) from anon, public;
+grant execute on function task_board_create(text, text, text), task_board_set_access(bigint, text, text), task_board_list(), task_board_close(bigint) to authenticated;
+revoke execute on function task_board_info(text, text), task_board_join(text, text, text, text), task_board_data(text, text),
+  task_add(text, text, text, text, text, date), task_edit(text, text, bigint, text, text, text, date), task_delete(text, text, bigint),
+  task_take(text, text, bigint), task_release(text, text, bigint), task_set_done(text, text, bigint, boolean),
+  task_invite(text, text, bigint, bigint, text), task_invite_answer(text, text, bigint, boolean), task_invite_cancel(text, text, bigint),
+  task_comments_list(text, text, bigint), task_comment(text, text, bigint, text), task_rename(text, text, text), task_set_pin(text, text, text),
+  task_person_remove(text, text, bigint), task_person_manager(text, text, bigint, boolean) from public;
+grant execute on function task_board_info(text, text), task_board_join(text, text, text, text), task_board_data(text, text),
+  task_add(text, text, text, text, text, date), task_edit(text, text, bigint, text, text, text, date), task_delete(text, text, bigint),
+  task_take(text, text, bigint), task_release(text, text, bigint), task_set_done(text, text, bigint, boolean),
+  task_invite(text, text, bigint, bigint, text), task_invite_answer(text, text, bigint, boolean), task_invite_cancel(text, text, bigint),
+  task_comments_list(text, text, bigint), task_comment(text, text, bigint, text), task_rename(text, text, text), task_set_pin(text, text, text),
+  task_person_remove(text, text, bigint), task_person_manager(text, text, bigint, boolean) to anon, authenticated;
 
 -- ---------- Phone line (ימות המשיח) ----------
 -- The Edge Function "ivr" serves the phone line (all of it with the service role):

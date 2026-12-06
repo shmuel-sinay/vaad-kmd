@@ -21,6 +21,7 @@ import TermsGate from './pages/TermsGate';
 import GuestPage from './pages/GuestPage';
 import BotPage from './pages/BotPage';
 import SideChatPage from './pages/SideChatPage';
+import TaskBoardPage from './pages/TaskBoardPage';
 import MaintenancePage from './pages/MaintenancePage';
 import { WaitingInbox } from './components/WaitingChat';
 
@@ -43,6 +44,9 @@ export default function App() {
   // A temporary side chat (#/x/<token>) stands alone: no login, nothing of the community site around it.
   const side = /^\/x\/([\w-]{16,})$/.exec(pathname);
   if (side && isConfigured) return <SideChatPage token={side[1]} />;
+  // A task board (#/t/<token>) stands alone too: nickname + personal code, no site account, no way into the site.
+  const board = /^\/t\/([\w-]{16,})$/.exec(pathname);
+  if (board && isConfigured) return <TaskBoardPage token={board[1]} />;
 
   if (!isConfigured) {
     return (

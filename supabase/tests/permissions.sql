@@ -1024,6 +1024,75 @@ select pg_temp.check((select count(*) = 0 from side_chat_info('old')), 'an expir
 reset role;
 select pg_temp.check((select count(*) = 0 from side_chats where token = 'old'), 'expired chats are deleted');
 
+-- Task boards: only the owner opens them; people join with a nick + personal code; nobody reads the tables directly.
+select pg_temp.as_user('00000000-0000-0000-0000-00000000000a');
+select pg_temp.denied($$select task_board_create('בדיקה')$$, 'a regular admin cannot open a task board');
+reset role;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000e0');
+create temp table task_tok as select task_board_create('לוח פתוח') as open_tok, task_board_create('לוח קוד', 'code', 'kmd123') as code_tok;
+grant select on task_tok to anon, authenticated;
+select pg_temp.denied($$select task_board_create('x', 'code', 'ab')$$, 'a board entry code needs at least 4 characters');
+create temp table task_keys (k text, who text);
+grant all on task_keys to anon, authenticated;
+insert into task_keys values (task_board_join((select open_tok from task_tok), 'המנהל', '9999'), 'owner');
+select pg_temp.check((select is_manager from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'owner'))), 'the owner joins as a board manager');
+reset role;
+select pg_temp.as_anon();
+select pg_temp.check((select mode = 'code' and my_nick is null from task_board_info((select code_tok from task_tok))), 'a visitor sees the entry screen without the code');
+select pg_temp.check(task_board_join((select code_tok from task_tok), 'אורח', '1234', 'wrong') is null, 'a wrong board code does not get in');
+select pg_temp.check(task_board_join((select code_tok from task_tok), 'אורח', '1234', 'KMD123') is not null, 'the right board code gets in');
+select pg_temp.denied($$select task_board_join((select open_tok from task_tok), 'קצר', '12')$$, 'a personal code needs at least 4 characters');
+insert into task_keys values (task_board_join((select open_tok from task_tok), 'ראובן', '1111'), 'a');
+insert into task_keys values (task_board_join((select open_tok from task_tok), 'שמעון', '2222'), 'b');
+select pg_temp.check(task_board_join((select open_tok from task_tok), ' ראובן ', '1111') = (select k from task_keys where who = 'a'), 'the same nick and code log back in');
+select pg_temp.check(task_board_join((select open_tok from task_tok), 'ראובן', '0000') is null, 'a taken nick with a wrong code does not get in');
+select pg_temp.check(task_board_data((select open_tok from task_tok), 'bad-key') is null, 'no data without a key');
+select pg_temp.denied($$select * from tasks$$, 'visitors cannot read the task tables directly');
+select pg_temp.denied($$select task_board_list()$$, 'visitors cannot list boards');
+create temp table task_ids (id bigint, which text);
+grant all on task_ids to anon, authenticated;
+insert into task_ids values (task_add((select open_tok from task_tok), (select k from task_keys where who = 'a'), 'לסדר כיסאות', 'באולם', 'urgent', current_date + 1), 't1');
+select pg_temp.denied($$select task_add((select open_tok from task_tok), 'bad-key', 'x')$$, 'a wrong key cannot add a task');
+select task_take((select open_tok from task_tok), (select k from task_keys where who = 'b'), (select id from task_ids where which = 't1'));
+select pg_temp.denied($$select task_take((select open_tok from task_tok), (select k from task_keys where who = 'a'), (select id from task_ids where which = 't1'))$$, 'a taken task cannot be taken by someone else');
+select pg_temp.denied($$select task_delete((select open_tok from task_tok), (select k from task_keys where who = 'b'), (select id from task_ids where which = 't1'))$$, 'only the creator or a manager deletes a task');
+-- b hands the task over to a; a accepts.
+select task_invite((select open_tok from task_tok), (select k from task_keys where who = 'b'), (select id from task_ids where which = 't1'),
+  (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'a'))), 'תוכל?');
+select pg_temp.check((select jsonb_array_length(task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'invites') = 1), 'the invited person sees the invitation');
+select task_invite_answer((select open_tok from task_tok), (select k from task_keys where who = 'a'),
+  ((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'invites'->0->>'id')::bigint), true);
+select pg_temp.check((select (t->>'assignee_id')::bigint = (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'a')))
+  from jsonb_array_elements(task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'tasks') t), 'accepting an invitation takes the task');
+select task_dm_send((select open_tok from task_tok), (select k from task_keys where who = 'a'),
+  (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'b'))), 'מה בדיוק צריך?', (select id from task_ids where which = 't1'));
+select pg_temp.check((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'b'))->>'unread')::int = 1, 'a private message shows as unread');
+select pg_temp.check((select count(*) = 1 from task_dm_messages((select open_tok from task_tok), (select k from task_keys where who = 'b'),
+  (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'a'))))), 'the other side reads the private chat');
+select pg_temp.check((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'b'))->>'unread')::int = 0, 'reading marks the chat read');
+select pg_temp.check((select count(*) = 0 from task_dm_messages((select open_tok from task_tok), (select k from task_keys where who = 'owner'),
+  (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'a'))))), 'a third person does not see a private chat');
+select pg_temp.check((select count(*) = 1 and bool_and(unread = 0) from task_dm_list((select open_tok from task_tok), (select k from task_keys where who = 'a'))), 'the sender sees the conversation in his list');
+select task_comment((select open_tok from task_tok), (select k from task_keys where who = 'a'), (select id from task_ids where which = 't1'), 'מתחיל');
+select pg_temp.check((select count(*) = 1 from task_comments_list((select open_tok from task_tok), (select k from task_keys where who = 'b'), (select id from task_ids where which = 't1'))), 'comments are seen by the board');
+select task_set_done((select open_tok from task_tok), (select k from task_keys where who = 'a'), (select id from task_ids where which = 't1'), true);
+select pg_temp.check((select (p->>'done')::int = 1 from jsonb_array_elements(task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'people') p where p->>'nick' = 'ראובן'), 'a done task counts for its holder');
+select pg_temp.denied($$select task_person_remove((select open_tok from task_tok), (select k from task_keys where who = 'a'), 1)$$, 'only a manager removes people');
+reset role;
+select pg_temp.as_user('00000000-0000-0000-0000-00000000000d');
+select pg_temp.denied($$select * from task_boards$$, 'members cannot read boards directly');
+select pg_temp.check((select count(*) = 0 from task_board_list()), 'members do not see boards');
+reset role;
+select pg_temp.as_anon();
+select task_person_remove((select open_tok from task_tok), (select k from task_keys where who = 'owner'),
+  (select my_id from task_board_info((select open_tok from task_tok), (select k from task_keys where who = 'b'))));
+select pg_temp.denied($$select task_add((select open_tok from task_tok), (select k from task_keys where who = 'b'), 'עוד')$$, 'a removed person cannot act');
+reset role;
+select pg_temp.as_user('00000000-0000-0000-0000-0000000000e0');
+select task_board_close((select id from task_board_list() where title = 'לוח פתוח'));
+reset role;
+select pg_temp.check((select count(*) = 0 from tasks) and (select count(*) = 0 from task_boards where title = 'לוח פתוח'), 'closing deletes the board and its tasks');
+
 -- A conversation with someone still waiting for approval (and an email to the address he signed up with).
 insert into auth.users (id, email, raw_user_meta_data) values ('00000000-0000-0000-0000-00000000a0a1', 'waiting@x.com', '{"display_name":"ממתין"}');
 select set_config('request.jwt.claim.sub', '', false);
