@@ -3865,6 +3865,9 @@ create table if not exists task_log (
   created_at  timestamptz not null default now()
 );
 create index if not exists task_log_board_idx on task_log (board_id, id);
+-- What a manager needs to undo the action (the state before it), and when it was undone.
+alter table task_log add column if not exists undo jsonb;
+alter table task_log add column if not exists undone_at timestamptz;
 
 alter table task_boards enable row level security;
 alter table task_people enable row level security;
@@ -3888,10 +3891,15 @@ begin
   return me;
 end $$;
 
+create or replace function task_note_undo(p_board bigint, p_task bigint, p_nick text, p_action text, p_title text, p_undo jsonb) returns void
+language sql security definer set search_path = public as $$
+  insert into task_log (board_id, task_id, nick, action, task_title, undo) values (p_board, p_task, p_nick, p_action, p_title, p_undo);
+  delete from task_log where board_id = p_board and id <= (select id from task_log where board_id = p_board order by id desc offset 500 limit 1);
+$$;
+
 create or replace function task_note(p_board bigint, p_task bigint, p_nick text, p_action text, p_title text) returns void
 language sql security definer set search_path = public as $$
-  insert into task_log (board_id, task_id, nick, action, task_title) values (p_board, p_task, p_nick, p_action, p_title);
-  delete from task_log where board_id = p_board and id <= (select id from task_log where board_id = p_board order by id desc offset 500 limit 1);
+  select task_note_undo(p_board, p_task, p_nick, p_action, p_title, null);
 $$;
 
 -- Owner (site admin side): open, list, change entry, close.
@@ -3951,7 +3959,7 @@ end $$;
 create or replace function task_board_join(p_token text, p_nick text, p_pin text, p_code text default null) returns text
 language plpgsql security definer set search_path = public as $$
 declare b task_boards; nk text := left(regexp_replace(trim(coalesce(p_nick, '')), '\s+', ' ', 'g'), 30); pin text := trim(coalesce(p_pin, ''));
-        p task_people; k text;
+        p task_people; k text; pid bigint;
 begin
   select * into b from task_boards where token = p_token;
   if b.id is null then raise exception 'הלוח הזה נסגר או שהקישור שגוי'; end if;
@@ -3981,8 +3989,9 @@ begin
   -- The site owner is always a manager; on a board with no manager yet, the first to join becomes one.
   insert into task_people (board_id, key, nick, pin_hash, is_manager)
     values (b.id, k, nk, extensions.crypt(pin, extensions.gen_salt('bf', 6)),
-            is_owner() or not exists (select 1 from task_people where board_id = b.id and is_manager));
-  perform task_note(b.id, null, nk, 'joined', null);
+            is_owner() or not exists (select 1 from task_people where board_id = b.id and is_manager))
+    returning id into pid;
+  perform task_note_undo(b.id, null, nk, 'joined', null, jsonb_build_object('person_id', pid));
   return k;
 end $$;
 
@@ -4021,7 +4030,7 @@ begin
   insert into task_announcements (board_id, author_id, author_nick, body, urgent)
     values (me.board_id, me.id, me.nick, left(trim(p_body), 1500), coalesce(p_urgent, false)) returning id into aid;
   insert into task_ann_reads (ann_id, person_id) values (aid, me.id);
-  perform task_note(me.board_id, null, me.nick, case when p_urgent then 'announced:urgent' else 'announced' end, left(trim(p_body), 120));
+  perform task_note_undo(me.board_id, null, me.nick, case when p_urgent then 'announced:urgent' else 'announced' end, left(trim(p_body), 120), jsonb_build_object('ann', aid));
   return aid;
 end $$;
 
@@ -4073,7 +4082,8 @@ begin
         'readers', case when me.is_manager then coalesce((select jsonb_agg(p.nick order by lower(p.nick)) from task_ann_reads r
                      join task_people p on p.id = r.person_id where r.ann_id = a.id), '[]') end) order by a.id desc)
       from (select * from task_announcements where board_id = me.board_id order by id desc limit 30) a), '[]'),
-    'log', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'task_id', l.task_id, 'nick', l.nick, 'action', l.action, 'task_title', l.task_title, 'created_at', l.created_at) order by l.id desc)
+    'log', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'task_id', l.task_id, 'nick', l.nick, 'action', l.action, 'task_title', l.task_title, 'created_at', l.created_at,
+        'can_undo', l.undo is not null and l.undone_at is null, 'undone', l.undone_at is not null) order by l.id desc)
       from (select * from task_log where board_id = me.board_id order by id desc limit 80) l), '[]'));
 end $$;
 
@@ -4090,7 +4100,7 @@ begin
     values (me.board_id, left(trim(p_title), 120), left(trim(coalesce(p_body, '')), 2000),
             case when p_priority = 'urgent' then 'urgent' else 'normal' end, p_due, me.id, me.nick)
     returning id into tid;
-  perform task_note(me.board_id, tid, me.nick, 'added', left(trim(p_title), 120));
+  perform task_note_undo(me.board_id, tid, me.nick, 'added', left(trim(p_title), 120), jsonb_build_object('task_id', tid));
   return tid;
 end $$;
 
@@ -4114,7 +4124,7 @@ begin
   update tasks set title = left(trim(p_title), 120), body = left(trim(coalesce(p_body, '')), 2000),
          priority = case when p_priority = 'urgent' then 'urgent' else 'normal' end, due_date = p_due
    where id = t.id;
-  perform task_note(me.board_id, t.id, me.nick, 'edited', left(trim(p_title), 120));
+  perform task_note_undo(me.board_id, t.id, me.nick, 'edited', left(trim(p_title), 120), jsonb_build_object('task', to_jsonb(t)));
 end $$;
 
 create or replace function task_delete(p_token text, p_key text, p_task bigint) returns void
@@ -4122,8 +4132,10 @@ language plpgsql security definer set search_path = public as $$
 declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
 begin
   if not (me.is_manager or t.created_by = me.id) then raise exception 'רק מי שיצר את המשימה או מנהל הלוח' using errcode = '42501'; end if;
+  perform task_note_undo(me.board_id, null, me.nick, 'deleted', t.title, jsonb_build_object('task', to_jsonb(t),
+    'comments', coalesce((select jsonb_agg(to_jsonb(c) order by c.id) from task_comments c where c.task_id = t.id), '[]'),
+    'dms', coalesce((select jsonb_agg(d.id) from task_dms d where d.task_id = t.id), '[]')));
   delete from tasks where id = t.id;
-  perform task_note(me.board_id, null, me.nick, 'deleted', t.title);
 end $$;
 
 -- "I'll take it": only a free task. Pending invitations for it are closed.
@@ -4136,7 +4148,7 @@ begin
   update tasks set assignee_id = me.id, status = 'taken', taken_at = now() where id = t.id;
   update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending' and to_id <> me.id;
   update task_invites set status = 'accepted', answered_at = now() where task_id = t.id and status = 'pending' and to_id = me.id;
-  perform task_note(me.board_id, t.id, me.nick, 'took', t.title);
+  perform task_note_undo(me.board_id, t.id, me.nick, 'took', t.title, jsonb_build_object('task', to_jsonb(t)));
 end $$;
 
 create or replace function task_release(p_token text, p_key text, p_task bigint) returns void
@@ -4145,7 +4157,7 @@ declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_t
 begin
   if not (t.assignee_id = me.id or me.is_manager) then raise exception 'רק מי שלקח את המשימה או מנהל הלוח' using errcode = '42501'; end if;
   update tasks set assignee_id = null, status = 'open', taken_at = null, done_at = null, done_by = null where id = t.id;
-  perform task_note(me.board_id, t.id, me.nick, 'released', t.title);
+  perform task_note_undo(me.board_id, t.id, me.nick, 'released', t.title, jsonb_build_object('task', to_jsonb(t)));
 end $$;
 
 -- Done (or undone). A free task marked done counts for whoever marked it.
@@ -4159,10 +4171,10 @@ begin
   if p_done then
     update tasks set status = 'done', done_at = now(), done_by = me.id, assignee_id = coalesce(assignee_id, me.id), taken_at = coalesce(taken_at, now()) where id = t.id;
     update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending';
-    perform task_note(me.board_id, t.id, me.nick, 'done', t.title);
+    perform task_note_undo(me.board_id, t.id, me.nick, 'done', t.title, jsonb_build_object('task', to_jsonb(t)));
   else
     update tasks set status = case when assignee_id is null then 'open' else 'taken' end, done_at = null, done_by = null where id = t.id;
-    perform task_note(me.board_id, t.id, me.nick, 'reopened', t.title);
+    perform task_note_undo(me.board_id, t.id, me.nick, 'reopened', t.title, jsonb_build_object('task', to_jsonb(t)));
   end if;
 end $$;
 
@@ -4184,7 +4196,7 @@ begin
   end if;
   insert into task_invites (task_id, from_id, to_id, note) values (t.id, me.id, p_to, left(trim(coalesce(p_note, '')), 300))
     on conflict (task_id, to_id) where status = 'pending' do update set from_id = excluded.from_id, note = excluded.note, created_at = now();
-  perform task_note(me.board_id, t.id, me.nick, 'invited:' || toname, t.title);
+  perform task_note_undo(me.board_id, t.id, me.nick, 'invited:' || toname, t.title, jsonb_build_object('invite_task', t.id, 'invite_to', p_to));
 end $$;
 
 -- Accepting takes the task if it is free, or was held by the one who invited (or the inviter is its creator / a manager).
@@ -4198,7 +4210,7 @@ begin
   select * into inviter from task_people where id = i.from_id;
   if not p_accept then
     update task_invites set status = 'declined', answered_at = now() where id = i.id;
-    perform task_note(me.board_id, t.id, me.nick, 'declined', t.title);
+    perform task_note_undo(me.board_id, t.id, me.nick, 'declined', t.title, jsonb_build_object('invite', i.id));
     return;
   end if;
   if t.status = 'done' then raise exception 'המשימה כבר בוצעה'; end if;
@@ -4209,7 +4221,7 @@ begin
   update tasks set assignee_id = me.id, status = 'taken', taken_at = now() where id = t.id;
   update task_invites set status = 'accepted', answered_at = now() where id = i.id;
   update task_invites set status = 'declined', answered_at = now() where task_id = t.id and status = 'pending';
-  perform task_note(me.board_id, t.id, me.nick, 'accepted', t.title);
+  perform task_note_undo(me.board_id, t.id, me.nick, 'accepted', t.title, jsonb_build_object('task', to_jsonb(t)));
 end $$;
 
 create or replace function task_invite_cancel(p_token text, p_key text, p_invite bigint) returns void
@@ -4229,14 +4241,14 @@ $$;
 
 create or replace function task_comment(p_token text, p_key text, p_task bigint, p_body text) returns void
 language plpgsql security definer set search_path = public as $$
-declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task);
+declare me task_people := task_need(p_token, p_key); t tasks := task_get(me, p_task); cid bigint;
 begin
   if coalesce(trim(p_body), '') = '' then raise exception 'התגובה ריקה'; end if;
   if (select count(*) from task_comments where person_id = me.id and created_at > now() - interval '1 minute') >= 15 then
     raise exception 'יותר מדי תגובות בדקה, חכו רגע';
   end if;
-  insert into task_comments (task_id, person_id, nick, body) values (t.id, me.id, me.nick, left(trim(p_body), 1000));
-  perform task_note(me.board_id, t.id, me.nick, 'commented', t.title);
+  insert into task_comments (task_id, person_id, nick, body) values (t.id, me.id, me.nick, left(trim(p_body), 1000)) returning id into cid;
+  perform task_note_undo(me.board_id, t.id, me.nick, 'commented', t.title, jsonb_build_object('comment', cid));
 end $$;
 
 create or replace function task_rename(p_token text, p_key text, p_nick text) returns void
@@ -4269,9 +4281,18 @@ begin
   if p_person = me.id then raise exception 'אי אפשר להסיר את עצמך'; end if;
   select nick into nk from task_people where id = p_person and board_id = me.board_id;
   if nk is null then raise exception 'המשתמש לא נמצא בלוח'; end if;
+  perform task_note_undo(me.board_id, null, me.nick, 'removed:' || nk, null, jsonb_build_object(
+    'person', (select to_jsonb(p) from task_people p where p.id = p_person),
+    'tasks', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'status', t.status, 'taken_at', t.taken_at, 'done_at', t.done_at)) from tasks t where t.assignee_id = p_person), '[]'),
+    'created', coalesce((select jsonb_agg(t.id) from tasks t where t.created_by = p_person), '[]'),
+    'done_by', coalesce((select jsonb_agg(t.id) from tasks t where t.done_by = p_person), '[]'),
+    'dms_from', coalesce((select jsonb_agg(d.id) from task_dms d where d.from_id = p_person), '[]'),
+    'dms_to', coalesce((select jsonb_agg(d.id) from task_dms d where d.to_id = p_person), '[]'),
+    'comments', coalesce((select jsonb_agg(c.id) from task_comments c where c.person_id = p_person), '[]'),
+    'invites', coalesce((select jsonb_agg(to_jsonb(i)) from task_invites i where i.from_id = p_person or i.to_id = p_person), '[]'),
+    'reads', coalesce((select jsonb_agg(r.ann_id) from task_ann_reads r where r.person_id = p_person), '[]')));
   update tasks set status = 'open', taken_at = null where assignee_id = p_person and status = 'taken';
   delete from task_people where id = p_person;
-  perform task_note(me.board_id, null, me.nick, 'removed:' || nk, null);
 end $$;
 
 create or replace function task_person_manager(p_token text, p_key text, p_person bigint, p_on boolean) returns void
@@ -4341,6 +4362,106 @@ end $$;
 
 revoke execute on function task_dm_list(text, text), task_dm_messages(text, text, bigint, bigint), task_dm_send(text, text, bigint, text, bigint) from public;
 grant execute on function task_dm_list(text, text), task_dm_messages(text, text, bigint, bigint), task_dm_send(text, text, bigint, text, bigint) to anon, authenticated;
+
+-- A manager undoes an action from the activity log, from the state saved with it. A change to a task is undone only
+-- when it is the latest change to that task still standing (undo them one by one, newest first). The undo is logged too.
+create or replace function task_undo(p_token text, p_key text, p_log bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); l task_log; kind text; u jsonb; t tasks; tid bigint; p task_people; x jsonb;
+begin
+  if not me.is_manager then raise exception 'רק מנהל הלוח יכול לבטל פעולות' using errcode = '42501'; end if;
+  select * into l from task_log where id = p_log and board_id = me.board_id for update;
+  if l.id is null then raise exception 'הפעולה לא נמצאה ביומן'; end if;
+  if l.undone_at is not null then raise exception 'הפעולה כבר בוטלה'; end if;
+  if l.undo is null then raise exception 'את הפעולה הזאת אי אפשר לבטל'; end if;
+  kind := split_part(l.action, ':', 1);
+  u := l.undo;
+
+  if kind in ('edited', 'took', 'released', 'done', 'reopened', 'accepted') then
+    t := jsonb_populate_record(null::tasks, u->'task');
+    if not exists (select 1 from tasks where id = t.id and board_id = me.board_id) then raise exception 'המשימה כבר לא קיימת'; end if;
+    if exists (select 1 from task_log g where g.board_id = me.board_id and g.task_id = t.id and g.id > l.id and g.undone_at is null
+                 and split_part(g.action, ':', 1) in ('edited', 'took', 'released', 'done', 'reopened', 'accepted')) then
+      raise exception 'יש שינוי מאוחר יותר במשימה הזאת. קודם בטל אותו';
+    end if;
+    update tasks set title = t.title, body = t.body, priority = t.priority, due_date = t.due_date,
+           assignee_id = (select id from task_people where id = t.assignee_id), status = t.status,
+           taken_at = t.taken_at, done_at = t.done_at, done_by = (select id from task_people where id = t.done_by)
+     where id = t.id;
+    update tasks set status = 'open', taken_at = null where id = t.id and status = 'taken' and assignee_id is null;
+    tid := t.id;
+  elsif kind = 'added' then
+    tid := (u->>'task_id')::bigint;
+    delete from tasks where id = tid and board_id = me.board_id;
+    if not found then raise exception 'המשימה כבר לא קיימת'; end if;
+    tid := null;
+  elsif kind = 'deleted' then
+    t := jsonb_populate_record(null::tasks, u->'task');
+    if exists (select 1 from tasks where id = t.id) then raise exception 'המשימה כבר שוחזרה'; end if;
+    insert into tasks overriding system value
+      select t.id, me.board_id, t.title, t.body, t.priority, t.due_date, (select id from task_people where id = t.created_by), t.creator_nick,
+             (select id from task_people where id = t.assignee_id), t.status, t.created_at, t.taken_at, t.done_at, (select id from task_people where id = t.done_by);
+    update tasks set status = 'open', taken_at = null where id = t.id and status = 'taken' and assignee_id is null;
+    insert into task_comments overriding system value
+      select c.id, t.id, (select id from task_people where id = c.person_id), c.nick, c.body, c.created_at
+        from jsonb_populate_recordset(null::task_comments, u->'comments') c;
+    update task_dms set task_id = t.id where board_id = me.board_id and id in (select (jsonb_array_elements_text(u->'dms'))::bigint);
+    tid := t.id;
+  elsif kind = 'invited' then
+    delete from task_invites where task_id = (u->>'invite_task')::bigint and to_id = (u->>'invite_to')::bigint and status = 'pending';
+    tid := (u->>'invite_task')::bigint;
+  elsif kind = 'declined' then
+    update task_invites i set status = 'pending', answered_at = null
+     where i.id = (u->>'invite')::bigint and i.status = 'declined'
+       and not exists (select 1 from task_invites o where o.task_id = i.task_id and o.to_id = i.to_id and o.status = 'pending')
+       and exists (select 1 from tasks k where k.id = i.task_id and k.status <> 'done' and k.board_id = me.board_id);
+    tid := l.task_id;
+  elsif kind = 'commented' then
+    delete from task_comments where id = (u->>'comment')::bigint;
+    tid := l.task_id;
+  elsif kind = 'announced' then
+    delete from task_announcements where id = (u->>'ann')::bigint and board_id = me.board_id;
+  elsif kind = 'joined' then
+    if (u->>'person_id')::bigint = me.id then raise exception 'אי אפשר להסיר את עצמך'; end if;
+    update tasks set status = 'open', taken_at = null where assignee_id = (u->>'person_id')::bigint and status = 'taken';
+    delete from task_people where id = (u->>'person_id')::bigint and board_id = me.board_id;
+    if not found then raise exception 'המשתמש כבר לא בלוח'; end if;
+  elsif kind = 'removed' then
+    p := jsonb_populate_record(null::task_people, u->'person');
+    if exists (select 1 from task_people where id = p.id) then raise exception 'המשתמש כבר הוחזר'; end if;
+    if exists (select 1 from task_people where board_id = me.board_id and lower(nick) = lower(p.nick)) then
+      raise exception 'מישהו אחר כבר תפס את הכינוי %', p.nick;
+    end if;
+    insert into task_people overriding system value select p.*;
+    for x in select * from jsonb_array_elements(u->'tasks') loop
+      update tasks set assignee_id = p.id, status = case when x->>'status' = 'done' then 'done' else 'taken' end,
+             taken_at = (x->>'taken_at')::timestamptz
+       where id = (x->>'id')::bigint and board_id = me.board_id and (assignee_id is null or x->>'status' = 'done') and (status <> 'done' or x->>'status' = 'done');
+    end loop;
+    update tasks set created_by = p.id where board_id = me.board_id and created_by is null and id in (select (jsonb_array_elements_text(u->'created'))::bigint);
+    update tasks set done_by = p.id where board_id = me.board_id and done_by is null and id in (select (jsonb_array_elements_text(u->'done_by'))::bigint);
+    update task_dms set from_id = p.id where board_id = me.board_id and from_id is null and id in (select (jsonb_array_elements_text(u->'dms_from'))::bigint);
+    update task_dms set to_id = p.id where board_id = me.board_id and to_id is null and id in (select (jsonb_array_elements_text(u->'dms_to'))::bigint);
+    update task_comments set person_id = p.id where person_id is null and id in (select (jsonb_array_elements_text(u->'comments'))::bigint);
+    insert into task_invites overriding system value
+      select i.id, i.task_id, (select id from task_people where id = i.from_id), i.to_id, i.note, i.status, i.created_at, i.answered_at
+        from jsonb_populate_recordset(null::task_invites, u->'invites') i
+       where exists (select 1 from tasks k where k.id = i.task_id) and exists (select 1 from task_people q where q.id = i.to_id)
+         and not exists (select 1 from task_invites o where o.id = i.id)
+         and (i.status <> 'pending' or not exists (select 1 from task_invites o where o.task_id = i.task_id and o.to_id = i.to_id and o.status = 'pending'));
+    insert into task_ann_reads (ann_id, person_id)
+      select a.id, p.id from task_announcements a where a.board_id = me.board_id and a.id in (select (jsonb_array_elements_text(u->'reads'))::bigint)
+      on conflict do nothing;
+  else
+    raise exception 'את הפעולה הזאת אי אפשר לבטל';
+  end if;
+
+  update task_log set undone_at = now() where id = l.id;
+  perform task_note(me.board_id, (select id from tasks where id = tid), me.nick, 'undid:' || kind, coalesce(l.task_title, split_part(l.action, ':', 2)));
+end $$;
+
+revoke execute on function task_undo(text, text, bigint), task_note_undo(bigint, bigint, text, text, text, jsonb) from public, anon, authenticated;
+grant execute on function task_undo(text, text, bigint) to anon, authenticated;
 
 revoke execute on function task_me(text, text), task_need(text, text), task_note(bigint, bigint, text, text, text), task_get(task_people, bigint) from anon, authenticated, public;
 revoke execute on function task_board_create(text, text, text), task_board_set_access(bigint, text, text), task_board_list(), task_board_close(bigint) from anon, public;

@@ -1628,3 +1628,5 @@ button.author:hover, .title-link:hover { text-decoration: underline; }
 .tb-ann-pop.urgent { color: var(--danger); }
 .tb-ann-pop .tb-ann-body { color: var(--text); font-size: 1.15rem; }
 .tb-ann-list { padding: 0; margin: 0; }
+.tb-undone .list-title, .tb-undone .tb-link { text-decoration: line-through; opacity: .6; }
+.tb-log-hint { list-style: none; padding: 4px 8px 10px; }
