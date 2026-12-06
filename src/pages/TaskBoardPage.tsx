@@ -61,6 +61,18 @@ interface Data {
   invites: Invite[];
   log: LogRow[];
   unread: number;
+  announcements: Ann[];
+}
+interface Ann {
+  id: number;
+  author_nick: string;
+  body: string;
+  urgent: boolean;
+  created_at: string;
+  read_by_me: boolean;
+  reads: number;
+  /** Managers only. */
+  readers: string[] | null;
 }
 interface Convo {
   other_id: number;
@@ -84,7 +96,7 @@ interface Comment {
   created_at: string;
   mine: boolean;
 }
-type Tab = 'board' | 'mine' | 'chats' | 'who' | 'log';
+type Tab = 'board' | 'news' | 'mine' | 'chats' | 'who' | 'log';
 type Filter = 'all' | 'open' | 'taken' | 'done';
 
 const store = {
@@ -137,6 +149,7 @@ function logText(l: LogRow): string {
     case 'declined': return `${l.nick} דחה הזמנה למשימה ${t}`;
     case 'commented': return `${l.nick} הגיב על המשימה ${t}`;
     case 'removed': return `${l.nick} הסיר את ${extra} מהלוח`;
+    case 'announced': return `${extra === 'urgent' ? 'הודעה דחופה' : 'הודעה לכולם'} מ${l.nick}: ${l.task_title ?? ''}`;
     default: return `${l.nick}: ${l.action} ${t}`;
   }
 }
@@ -163,6 +176,8 @@ export default function TaskBoardPage({ token }: { token: string }) {
   // Notifications: what was already seen, and how many came while the tab was hidden.
   const [notifyMode, setNotifyMode] = useState<NotifyMode>(getMode);
   const [bellOpen, setBellOpen] = useState(false);
+  const [annLater, setAnnLater] = useState<number[]>([]);
+  const [annWriting, setAnnWriting] = useState(false);
   const [offerDismissed, setOfferDismissed] = useState(() => store.get('task-notify-offer') === '1');
   const seenLog = useRef<number | null>(null);
   const seenUnread = useRef<number | null>(null);
@@ -235,6 +250,7 @@ export default function TaskBoardPage({ token }: { token: string }) {
         const mineTask = !!t && (t.assignee_id === c.meId || t.created_by === c.meId);
         const relevant =
           kind === 'added' ||
+          kind === 'announced' ||
           (kind === 'invited' && target === c.nick) ||
           (['commented', 'took', 'done', 'released', 'accepted', 'declined', 'edited', 'reopened'].includes(kind) && mineTask);
         if (!relevant && c.mode !== 'all') continue;
@@ -343,6 +359,9 @@ export default function TaskBoardPage({ token }: { token: string }) {
     const rank = (t: Task) => (t.status === 'done' ? 2 : t.status === 'taken' ? 1 : 0);
     return rank(a) - rank(b) || (b.priority === 'urgent' ? 1 : 0) - (a.priority === 'urgent' ? 1 : 0) || (a.due_date ?? '9999').localeCompare(b.due_date ?? '9999') || b.id - a.id;
   });
+  const unreadAnns = (data?.announcements ?? []).filter((a) => !a.read_by_me);
+  const popAnn = [...unreadAnns].reverse().find((a) => !annLater.includes(a.id)) ?? null;
+  const markRead = (a: Ann) => act('task_ann_read', { p_id: a.id });
   const counts = { all: tasks.length, open: tasks.filter((t) => t.status === 'open').length, taken: tasks.filter((t) => t.status === 'taken').length, done: tasks.filter((t) => t.status === 'done').length };
 
   return (
@@ -365,6 +384,10 @@ export default function TaskBoardPage({ token }: { token: string }) {
         <section className="pane tb-pane">
           <nav className="tabs tb-tabs" role="tablist">
             <button className={tab === 'board' ? 'on' : ''} onClick={() => setTab('board')} role="tab"><Icon name="checklist" size={20} /> לוח המשימות</button>
+            <button className={tab === 'news' ? 'on' : ''} onClick={() => setTab('news')} role="tab">
+              <Icon name="campaign" size={20} /> הודעות
+              {unreadAnns.length > 0 && <span className="badge-count">{unreadAnns.length}</span>}
+            </button>
             <button className={tab === 'mine' ? 'on' : ''} onClick={() => setTab('mine')} role="tab">
               <Icon name="assignment_ind" size={20} /> הדף שלי
               {myInvites.length > 0 && <span className="badge-count">{myInvites.length}</span>}
@@ -389,6 +412,13 @@ export default function TaskBoardPage({ token }: { token: string }) {
               <div className="spinner" />
             ) : tab === 'board' ? (
               <>
+                {unreadAnns.map((a) => (
+                  <div key={a.id} className={`tb-ann-banner ${a.urgent ? 'urgent' : ''}`}>
+                    <Icon name="campaign" size={22} />
+                    <div className="grow tb-wrap"><b>{a.urgent ? 'הודעה דחופה' : 'הודעה לכולם'} מ{a.author_nick}:</b> {a.body}</div>
+                    <button className="btn tonal small" onClick={() => markRead(a)}><Icon name="check" size={18} /> קראתי</button>
+                  </div>
+                ))}
                 <div className="tb-toolbar">
                   <button className="btn filled" onClick={() => setEditing('new')}><Icon name="add" size={20} /> משימה חדשה</button>
                   <div className="chips">
@@ -412,6 +442,8 @@ export default function TaskBoardPage({ token }: { token: string }) {
                   </div>
                 )}
               </>
+            ) : tab === 'news' ? (
+              <NewsPage anns={data.announcements} people={data.people.length} isManager={isManager} onWrite={() => setAnnWriting(true)} onRead={markRead} act={act} confirm={confirm} />
             ) : tab === 'mine' ? (
               <MyPage data={data} meId={meId!} nickOf={nickOf} tasks={tasks} perms={perms} h={handlers} act={act} />
             ) : tab === 'chats' ? (
@@ -442,6 +474,20 @@ export default function TaskBoardPage({ token }: { token: string }) {
       {task && <TaskDialog t={task} token={token} boardKey={boardKey} nickOf={nickOf} perms={perms} h={handlers} invites={data?.invites ?? []} onClose={() => setOpenTask(null)} onChanged={load} />}
       {editing && <EditDialog task={editing === 'new' ? null : editing} act={act} onClose={() => setEditing(null)} />}
       {inviting && <InviteDialog t={inviting} people={data?.people ?? []} meId={meId!} act={act} onClose={() => setInviting(null)} />}
+      {popAnn && !annWriting && (
+        <Modal title={popAnn.urgent ? 'הודעה דחופה לכולם' : 'הודעה לכולם'} onClose={() => setAnnLater((l) => [...l, popAnn.id])}>
+          <div className={`tb-ann-pop ${popAnn.urgent ? 'urgent' : ''}`}>
+            <Icon name="campaign" size={36} />
+            <p className="tb-ann-body">{popAnn.body}</p>
+            <p className="muted small">מאת {popAnn.author_nick} · {timeAgo(popAnn.created_at)}</p>
+          </div>
+          <div className="dialog-actions">
+            <button className="btn text" onClick={() => setAnnLater((l) => [...l, popAnn.id])}>אחר כך</button>
+            <button className="btn filled" onClick={() => markRead(popAnn)}><Icon name="check" size={18} /> קראתי</button>
+          </div>
+        </Modal>
+      )}
+      {annWriting && <AnnDialog act={act} people={data?.people.length ?? 0} onClose={() => setAnnWriting(false)} />}
       {bellOpen && <NotifyDialog mode={notifyMode} onMode={(m) => { setMode(m); setNotifyMode(m); }} onClose={() => setBellOpen(false)} />}
       {account && <AccountDialog nick={nick} act={act} onClose={() => setAccount(false)} onLogout={logout} onRenamed={loadInfo} />}
     </div>
@@ -1104,6 +1150,85 @@ function NotifyDialog({ mode, onMode, onClose }: { mode: NotifyMode; onMode: (m:
       <div className="dialog-actions">
         <button className="btn filled" onClick={onClose}>סגירה</button>
       </div>
+    </Modal>
+  );
+}
+
+function NewsPage({ anns, people, isManager, onWrite, onRead, act, confirm }: {
+  anns: Ann[];
+  people: number;
+  isManager: boolean;
+  onWrite: () => void;
+  onRead: (a: Ann) => void;
+  act: Act;
+  confirm: ReturnType<typeof useFeedback>['confirm'];
+}) {
+  async function remove(a: Ann) {
+    if (!(await confirm({ title: 'מחיקת ההודעה?', body: 'היא תיעלם אצל כולם.', confirmLabel: 'מחיקה', danger: true }))) return;
+    await act('task_ann_delete', { p_id: a.id }, 'ההודעה נמחקה');
+  }
+  return (
+    <div className="tb-news">
+      <div className="tb-toolbar">
+        {isManager ? (
+          <button className="btn filled" onClick={onWrite}><Icon name="campaign" size={20} /> הודעה חדשה לכולם</button>
+        ) : (
+          <p className="muted small">הודעות חשובות ממנהלי הלוח. הודעה חדשה קופצת לכולם עד שלוחצים "קראתי".</p>
+        )}
+      </div>
+      {anns.length === 0 ? (
+        <div className="empty-state">
+          <Icon name="campaign" size={48} />
+          <h2>עוד אין הודעות</h2>
+          {isManager && <p className="muted">הודעה שתפרסם תקפוץ אצל כל מי שבלוח.</p>}
+        </div>
+      ) : (
+        <ul className="tb-ann-list">
+          {anns.map((a) => (
+            <li key={a.id} className={`tb-ann ${a.urgent ? 'urgent' : ''} ${a.read_by_me ? '' : 'unread'}`}>
+              <div className="row gap">
+                <Icon name="campaign" size={20} />
+                <b>{a.urgent ? 'דחוף · ' : ''}{a.author_nick}</b>
+                <span className="muted small">{timeAgo(a.created_at)}</span>
+                <span className="grow" />
+                {!a.read_by_me && <button className="btn tonal small" onClick={() => onRead(a)}><Icon name="check" size={18} /> קראתי</button>}
+                {isManager && <button className="icon-btn" title="מחיקה" aria-label="מחיקה" onClick={() => remove(a)}><Icon name="delete" size={18} /></button>}
+              </div>
+              <p className="tb-ann-body">{a.body}</p>
+              <div className="muted small">
+                נקרא על ידי {a.reads} מתוך {people}
+                {a.readers && a.readers.length > 0 && <>: {a.readers.join(', ')}</>}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function AnnDialog({ act, people, onClose }: { act: Act; people: number; onClose: () => void }) {
+  const [body, setBody] = useState('');
+  const [urgent, setUrgent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!body.trim()) return;
+    setBusy(true);
+    if (await act('task_ann_post', { p_body: body.trim(), p_urgent: urgent }, 'ההודעה פורסמה לכולם')) onClose();
+    setBusy(false);
+  }
+  return (
+    <Modal title="הודעה לכולם" onClose={onClose}>
+      <form className="form-stack" onSubmit={submit}>
+        <textarea rows={5} maxLength={1500} value={body} onChange={(e) => setBody(e.target.value)} placeholder="מה חשוב שכולם ידעו?" autoFocus />
+        <label className="row gap"><input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} /> <span>דחוף (מודגש באדום)</span></label>
+        <p className="muted small">ההודעה תקפוץ בחלון אצל כל {people} האנשים שבלוח, ותופיע בראש הלוח עד שכל אחד ילחץ "קראתי". מי שהפעיל התראות יקבל גם התראה. תוכל לראות מי קרא.</p>
+        <div className="dialog-actions">
+          <button type="button" className="btn text" onClick={onClose}>ביטול</button>
+          <button className="btn filled" disabled={busy || !body.trim()}>פרסום לכולם</button>
+        </div>
+      </form>
     </Modal>
   );
 }

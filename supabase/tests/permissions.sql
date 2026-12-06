@@ -1080,6 +1080,19 @@ select pg_temp.check((select count(*) = 1 from task_comments_list((select open_t
 select task_set_done((select open_tok from task_tok), (select k from task_keys where who = 'a'), (select id from task_ids where which = 't1'), true);
 select pg_temp.check((select (p->>'done')::int = 1 from jsonb_array_elements(task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'people') p where p->>'nick' = 'ראובן'), 'a done task counts for its holder');
 select pg_temp.denied($$select task_person_remove((select open_tok from task_tok), (select k from task_keys where who = 'a'), 1)$$, 'only a manager removes people');
+-- Important messages to everyone: managers post, everyone sees them, each marks read, managers see who read.
+select pg_temp.denied($$select task_ann_post((select open_tok from task_tok), (select k from task_keys where who = 'a'), 'שלום')$$, 'only a manager posts a message to everyone');
+select task_ann_post((select open_tok from task_tok), (select k from task_keys where who = 'owner'), 'מחר בשמונה כולם כאן', true);
+select pg_temp.check((select jsonb_array_length(task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements') = 1
+  and not (task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements'->0->>'read_by_me')::boolean), 'everyone sees an unread message to everyone');
+select pg_temp.check((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements'->0->'readers') = 'null'::jsonb, 'a regular person does not see who read');
+select task_ann_read((select open_tok from task_tok), (select k from task_keys where who = 'a'),
+  ((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements'->0->>'id')::bigint));
+select pg_temp.check((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements'->0->>'read_by_me')::boolean, 'marking read sticks');
+select pg_temp.check((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'owner'))->'announcements'->0->'readers') ? 'ראובן', 'the manager sees who read');
+select pg_temp.denied($$select task_ann_delete((select open_tok from task_tok), (select k from task_keys where who = 'a'),
+  ((task_board_data((select open_tok from task_tok), (select k from task_keys where who = 'a'))->'announcements'->0->>'id')::bigint))$$, 'only a manager deletes a message to everyone');
+select pg_temp.denied($$select * from task_announcements$$, 'messages to everyone are not readable directly');
 reset role;
 select pg_temp.as_user('00000000-0000-0000-0000-00000000000d');
 select pg_temp.denied($$select * from task_boards$$, 'members cannot read boards directly');

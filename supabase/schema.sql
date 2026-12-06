@@ -2263,7 +2263,7 @@ begin
   truncate feedback_messages, message_reports, mute_log, scheduled_messages, room_mutes, push_queue, push_subscriptions, push_prefs,
     quiz_guesses, quote_quizzes, confession_comments, confession_reactions, confessions, events, email_queue, email_prefs, nickname_votes, nicknames, birthday_posts, birthdays, feedback, poll_votes, poll_options, polls, dm_reactions, dm_messages, dm_participants, dm_conversations, reactions, message_likes, stars,
     anon_authors, wall_posts, channel_reads, messages, channels, preapproved_emails, roster restart identity cascade;
-  foreach t in array array['thread_likes', 'thread_reads', 'threads', 'task_dms', 'task_log', 'task_comments', 'task_invites', 'tasks', 'task_people', 'task_boards', 'side_messages', 'side_chat_people', 'side_chats', 'waiting_mail', 'phone_callers', 'phone_listeners', 'phone_seen', 'phone_ids', 'phone_login_fails', 'phone_tzintuks'] loop
+  foreach t in array array['thread_likes', 'thread_reads', 'threads', 'task_dms', 'task_log', 'task_ann_reads', 'task_announcements', 'task_comments', 'task_invites', 'tasks', 'task_people', 'task_boards', 'side_messages', 'side_chat_people', 'side_chats', 'waiting_mail', 'phone_callers', 'phone_listeners', 'phone_seen', 'phone_ids', 'phone_login_fails', 'phone_tzintuks'] loop
     if to_regclass('public.' || t) is not null then execute format('truncate %I cascade', t); end if;
   end loop;
   delete from auth.users where id is not null;  -- Supabase rejects a DELETE without WHERE
@@ -3987,6 +3987,64 @@ begin
 end $$;
 
 -- Everything the page shows, in one poll.
+-- Important messages to everyone on a board ("הודעה לכולם"): posted and deleted by managers only, shown on top of the
+-- board until each person presses "read"; managers see who read. Written only via the functions below.
+create table if not exists task_announcements (
+  id          bigint generated always as identity primary key,
+  board_id    bigint not null references task_boards on delete cascade,
+  author_id   bigint references task_people on delete set null,
+  author_nick text not null,
+  body        text not null check (char_length(body) between 1 and 1500),
+  urgent      boolean not null default false,
+  created_at  timestamptz not null default now()
+);
+create index if not exists task_announcements_board_idx on task_announcements (board_id, id);
+create table if not exists task_ann_reads (
+  ann_id      bigint not null references task_announcements on delete cascade,
+  person_id   bigint not null references task_people on delete cascade,
+  read_at     timestamptz not null default now(),
+  primary key (ann_id, person_id)
+);
+alter table task_announcements enable row level security;
+alter table task_ann_reads enable row level security;
+revoke all on task_announcements, task_ann_reads from anon, authenticated;
+
+create or replace function task_ann_post(p_token text, p_key text, p_body text, p_urgent boolean default false) returns bigint
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key); aid bigint;
+begin
+  if not me.is_manager then raise exception 'רק מנהל הלוח יכול לפרסם הודעה לכולם' using errcode = '42501'; end if;
+  if coalesce(trim(p_body), '') = '' then raise exception 'ההודעה ריקה'; end if;
+  if (select count(*) from task_announcements where board_id = me.board_id and created_at > now() - interval '1 hour') >= 20 then
+    raise exception 'יותר מדי הודעות בשעה, חכו קצת';
+  end if;
+  insert into task_announcements (board_id, author_id, author_nick, body, urgent)
+    values (me.board_id, me.id, me.nick, left(trim(p_body), 1500), coalesce(p_urgent, false)) returning id into aid;
+  insert into task_ann_reads (ann_id, person_id) values (aid, me.id);
+  perform task_note(me.board_id, null, me.nick, case when p_urgent then 'announced:urgent' else 'announced' end, left(trim(p_body), 120));
+  return aid;
+end $$;
+
+create or replace function task_ann_delete(p_token text, p_key text, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  if not me.is_manager then raise exception 'רק מנהל הלוח' using errcode = '42501'; end if;
+  delete from task_announcements where id = p_id and board_id = me.board_id;
+  if not found then raise exception 'ההודעה לא נמצאה'; end if;
+end $$;
+
+create or replace function task_ann_read(p_token text, p_key text, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+declare me task_people := task_need(p_token, p_key);
+begin
+  if not exists (select 1 from task_announcements where id = p_id and board_id = me.board_id) then raise exception 'ההודעה לא נמצאה'; end if;
+  insert into task_ann_reads (ann_id, person_id) values (p_id, me.id) on conflict do nothing;
+end $$;
+
+revoke execute on function task_ann_post(text, text, text, boolean), task_ann_delete(text, text, bigint), task_ann_read(text, text, bigint) from public;
+grant execute on function task_ann_post(text, text, text, boolean), task_ann_delete(text, text, bigint), task_ann_read(text, text, bigint) to anon, authenticated;
+
 create or replace function task_board_data(p_token text, p_key text) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
 declare me task_people := task_me(p_token, p_key);
@@ -4008,6 +4066,13 @@ begin
       from task_invites i join tasks t on t.id = i.task_id
      where t.board_id = me.board_id and (i.from_id = me.id or i.to_id = me.id) and (i.status = 'pending' or i.answered_at > now() - interval '3 days')), '[]'),
     'unread', (select count(*) from task_dms d where d.to_id = me.id and d.read_at is null),
+    'announcements', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'author_nick', a.author_nick, 'body', a.body, 'urgent', a.urgent,
+        'created_at', a.created_at,
+        'read_by_me', exists (select 1 from task_ann_reads r where r.ann_id = a.id and r.person_id = me.id),
+        'reads', (select count(*) from task_ann_reads r where r.ann_id = a.id),
+        'readers', case when me.is_manager then coalesce((select jsonb_agg(p.nick order by lower(p.nick)) from task_ann_reads r
+                     join task_people p on p.id = r.person_id where r.ann_id = a.id), '[]') end) order by a.id desc)
+      from (select * from task_announcements where board_id = me.board_id order by id desc limit 30) a), '[]'),
     'log', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'task_id', l.task_id, 'nick', l.nick, 'action', l.action, 'task_title', l.task_title, 'created_at', l.created_at) order by l.id desc)
       from (select * from task_log where board_id = me.board_id order by id desc limit 80) l), '[]'));
 end $$;

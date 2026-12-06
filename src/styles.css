@@ -1619,3 +1619,12 @@ button.author:hover, .title-link:hover { text-decoration: underline; }
 .tb-offer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 14px; background: var(--secondary-container); color: var(--on-primary-container); }
 .tb-radio { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
 .tb-radio input { margin-top: 4px; }
+.tb-ann-banner { display: flex; align-items: center; gap: 10px; padding: 12px 14px; margin-bottom: 12px; border-radius: 14px; background: var(--primary-container); color: var(--on-primary-container); }
+.tb-ann-banner.urgent, .tb-ann.urgent { background: var(--danger-container); color: var(--danger); }
+.tb-ann { list-style: none; padding: 12px 14px; margin-bottom: 10px; border-radius: 14px; background: var(--surface); border: 1px solid var(--divider); }
+.tb-ann.unread { border-color: var(--primary); }
+.tb-ann-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; font-size: 1.05rem; }
+.tb-ann-pop { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; color: var(--primary); }
+.tb-ann-pop.urgent { color: var(--danger); }
+.tb-ann-pop .tb-ann-body { color: var(--text); font-size: 1.15rem; }
+.tb-ann-list { padding: 0; margin: 0; }
