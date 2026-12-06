@@ -1041,6 +1041,8 @@ select pg_temp.as_anon();
 select pg_temp.check((select mode = 'code' and my_nick is null from task_board_info((select code_tok from task_tok))), 'a visitor sees the entry screen without the code');
 select pg_temp.check(task_board_join((select code_tok from task_tok), 'אורח', '1234', 'wrong') is null, 'a wrong board code does not get in');
 select pg_temp.check(task_board_join((select code_tok from task_tok), 'אורח', '1234', 'KMD123') is not null, 'the right board code gets in');
+select pg_temp.check((select is_manager from task_board_info((select code_tok from task_tok), task_board_join((select code_tok from task_tok), 'אורח', '1234', 'KMD123'))), 'the first to join a board without a manager manages it');
+select pg_temp.check(not (select is_manager from task_board_info((select code_tok from task_tok), task_board_join((select code_tok from task_tok), 'שני', '1234', 'KMD123'))), 'the next one to join is a regular participant');
 select pg_temp.denied($$select task_board_join((select open_tok from task_tok), 'קצר', '12')$$, 'a personal code needs at least 4 characters');
 insert into task_keys values (task_board_join((select open_tok from task_tok), 'ראובן', '1111'), 'a');
 insert into task_keys values (task_board_join((select open_tok from task_tok), 'שמעון', '2222'), 'b');

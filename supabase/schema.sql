@@ -3978,8 +3978,10 @@ begin
     raise exception 'יותר מדי הצטרפויות בזמן קצר, נסו שוב בעוד כמה דקות';
   end if;
   k := translate(encode(extensions.gen_random_bytes(24), 'base64'), '+/=', '-_');
+  -- The site owner is always a manager; on a board with no manager yet, the first to join becomes one.
   insert into task_people (board_id, key, nick, pin_hash, is_manager)
-    values (b.id, k, nk, extensions.crypt(pin, extensions.gen_salt('bf', 6)), is_owner());
+    values (b.id, k, nk, extensions.crypt(pin, extensions.gen_salt('bf', 6)),
+            is_owner() or not exists (select 1 from task_people where board_id = b.id and is_manager));
   perform task_note(b.id, null, nk, 'joined', null);
   return k;
 end $$;
